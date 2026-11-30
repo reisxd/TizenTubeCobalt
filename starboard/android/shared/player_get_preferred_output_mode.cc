@@ -21,6 +21,24 @@
 #include "starboard/configuration.h"
 #include "starboard/shared/starboard/media/media_util.h"
 #include "starboard/shared/starboard/player/filter/player_components.h"
+#include "sys/system_properties.h"
+
+namespace {
+
+// Opt-in switch (default off) to prefer decode-to-texture over punch-out for
+// the main SDR player. Punch-out renders video on a hardware overlay that
+// screen capture (MediaProjection, screenshots) cannot see, so ambient /
+// bias-lighting apps only get a black frame during playback. With this set,
+// the video is composited into the app surface and becomes capturable, at
+// some GPU cost. Enable with:
+//   adb shell setprop debug.cobalt.decode_to_texture 1
+bool PreferDecodeToTexture() {
+  char value[PROP_VALUE_MAX] = {0};
+  return __system_property_get("debug.cobalt.decode_to_texture", value) > 0 &&
+         value[0] == '1';
+}
+
+}  // namespace
 
 SbPlayerOutputMode SbPlayerGetPreferredOutputMode(
     const SbPlayerCreationParam* creation_param) {
@@ -94,7 +112,8 @@ SbPlayerOutputMode SbPlayerGetPreferredOutputMode(
   int number_of_output_modes_to_check = 2;
 
   if (is_sdr) {
-    if (creation_param->output_mode == kSbPlayerOutputModeDecodeToTexture) {
+    if (creation_param->output_mode == kSbPlayerOutputModeDecodeToTexture ||
+        PreferDecodeToTexture()) {
       output_modes_to_check[0] = kSbPlayerOutputModeDecodeToTexture;
       output_modes_to_check[1] = kSbPlayerOutputModePunchOut;
     } else {
