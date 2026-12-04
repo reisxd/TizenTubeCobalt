@@ -2,115 +2,16 @@ name: android_27.lts
 
 on:
   workflow_dispatch:
-  # '**' matches every branch, including names with '/' such as
-  # copilot/tizentube-tv-optimizations ('*' alone would not).
-  push:
-    branches:
-      - '**'
-  pull_request:
-    branches:
-      - '**'
 
 permissions:
-  contents: write
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  JAVA_VERSION: '17'
-  ANDROID_PLATFORM: 'android-34'
-  ANDROID_BUILD_TOOLS: '34.0.0'
+  contents: read
+  pull-requests: read
 
 jobs:
-  build-apk:
-    name: build_apk
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '${{ env.JAVA_VERSION }}'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools build-tools;${{ env.ANDROID_BUILD_TOOLS }} platforms;${{ env.ANDROID_PLATFORM }}'
-          accept-android-sdk-licenses: true
-
-      - name: Cache Gradle
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle', 'gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: |
-            gradle-${{ runner.os }}-
-
-      - name: Make gradlew executable
-        run: chmod +x ./gradlew
-
-      - name: Create debug keystore
-        run: |
-          mkdir -p "$HOME/.android"
-          if [ ! -f "$HOME/.android/debug.keystore" ]; then
-            keytool -genkeypair -v \
-              -keystore "$HOME/.android/debug.keystore" \
-              -storetype PKCS12 \
-              -storepass android -keypass android \
-              -alias androiddebugkey \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
-          fi
-
-      - name: Build release APK
-        run: ./gradlew assembleRelease --no-daemon --stacktrace
-
-      - name: Sign APK with debug keystore if unsigned
-        run: |
-          shopt -s globstar nullglob
-          apksigner="$(find "${ANDROID_HOME}/build-tools" -name apksigner -type f | sort -V | tail -1)"
-          for apk in app/build/outputs/apk/**/*.apk; do
-            if "${apksigner}" verify "${apk}" >/dev/null 2>&1; then
-              echo "${apk} already signed."
-            else
-              echo "Signing ${apk} with the debug keystore."
-              "${apksigner}" sign \
-                --ks "$HOME/.android/debug.keystore" \
-                --ks-key-alias androiddebugkey \
-                --ks-pass pass:android \
-                --key-pass pass:android \
-                --out "${apk}.signed" "${apk}"
-              mv "${apk}.signed" "${apk}"
-            fi
-          done
-
-      - name: Upload APK
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: tizentube-release-apk
-          path: app/build/outputs/apk/**/*.apk
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            app/build/outputs/apk/release/*.apk \
-            --title "${GITHUB_REF_NAME}" \
-            --generate-notes \
-            || gh release upload "${GITHUB_REF_NAME}" \
-                 app/build/outputs/apk/release/*.apk --clobber
+  android-arm64:
+    uses: ./.github/workflows/main.yaml
+    with:
+      platform: android-arm64
+      nightly: "false"
+      run_api_leak_detector: false
+    secrets: inherit
