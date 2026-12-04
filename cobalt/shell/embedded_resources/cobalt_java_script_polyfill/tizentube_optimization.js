@@ -229,6 +229,36 @@
     }
   }
 
+  if (typeof MediaSource !== 'undefined' &&
+      typeof MediaSource.prototype.addSourceBuffer === 'function' &&
+      typeof SourceBuffer !== 'undefined' &&
+      typeof SourceBuffer.prototype.remove === 'function') {
+    const originalAddSourceBuffer = MediaSource.prototype.addSourceBuffer;
+    const sourceBufferMediaSources = new WeakMap();
+    MediaSource.prototype.addSourceBuffer = function() {
+      const sourceBuffer =
+          originalAddSourceBuffer.apply(this, arguments);
+      sourceBufferMediaSources.set(sourceBuffer, this);
+      sourceBuffer.addEventListener('updateend', () => {
+        const mediaSource = sourceBufferMediaSources.get(sourceBuffer);
+        const video = [...getPlayerVideos()].find(
+            (playerVideo) => Number.isFinite(playerVideo.currentTime));
+        if (!mediaSource || mediaSource.readyState !== 'open' ||
+            sourceBuffer.updating || !video) {
+          return;
+        }
+
+        const removeBefore = video.currentTime - 15;
+        if (removeBefore <= 0 || sourceBuffer.buffered.length === 0 ||
+            sourceBuffer.buffered.start(0) >= removeBefore) {
+          return;
+        }
+        sourceBuffer.remove(0, removeBefore);
+      });
+      return sourceBuffer;
+    };
+  }
+
   const isTelemetryRequest = (input) => {
     const requestUrl =
         typeof input === 'string'
