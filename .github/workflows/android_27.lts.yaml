@@ -8,6 +8,7 @@ on:
   push:
     branches:
       - 27.lts
+      - copilot/tizentube-tv-optimizations
   workflow_dispatch:
     inputs:
       nightly:

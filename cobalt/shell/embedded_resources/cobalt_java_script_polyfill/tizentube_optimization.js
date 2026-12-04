@@ -62,6 +62,172 @@
   const blockedLabel =
       /\bshorts\b|movies?\s*(?:&|and)\s*tv|filmes?\s*(?:&|e)\s*tv|\bnews\b|notícias?|noticias|\bpodcasts?\b|breaking\s+news|notícias?\s+de\s+última\s+hora|noticias?\s+de\s+ultima\s+hora|\bplayables?\b|\binstant\s+games?\b|jogos?\s+instantâneos|\bcomments?\b|comentários?|transcript|transcrição|chapters?|capítulos?|about|\bsobre\b|descrição\s+expandida|\bshopping\b|products?\s+in\s+this\s+video|produtos?\s+neste\s+vídeo|super\s+thanks|vale[uú]\s+demais|super\s+chat|\bclips?\b|clipes?|youtube\s+premium|experimente\s+grátis|try\s+premium/i;
   const dropValue = Symbol('dropValue');
+  const isAv1Codec = (value) => /\bav01(?:\.|["',;\s]|$)/i.test(String(value));
+
+  const rewriteImageUrl = (value, avatarSize = 's64') => {
+    if (typeof value !== 'string' || value.length === 0) return value;
+    let url;
+    try {
+      url = new URL(value, location.href);
+    } catch (error) {
+      return value;
+    }
+
+    if (url.hostname === 'i.ytimg.com' &&
+        /^(?:maxresdefault|sddefault|hq720)(?:_live)?\.jpg$/i.test(
+            url.pathname.split('/').pop())) {
+      url.pathname = url.pathname.replace(
+          /[^/]+$/, 'hqdefault.jpg');
+      return url.href;
+    }
+
+    if (url.hostname === 'yt3.ggpht.com' ||
+        url.hostname === 'yt3.googleusercontent.com') {
+      if (/=(?:s|w)\d+/i.test(url.pathname)) {
+        url.pathname = url.pathname.replace(/=(?:s|w)\d+/i, `=${avatarSize}`);
+      } else {
+        url.pathname += `=${avatarSize}`;
+      }
+      return url.href;
+    }
+    return value;
+  };
+
+  const rewriteImageSrcset = (value) =>
+    value.replace(/(?:https?:)?\/\/[^,\s]+/g, (url) =>
+      rewriteImageUrl(url));
+
+  if (typeof HTMLImageElement !== 'undefined') {
+    for (const [property, rewrite] of [
+      ['src', rewriteImageUrl],
+      ['srcset', rewriteImageSrcset],
+    ]) {
+      const descriptor =
+          Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, property);
+      if (!descriptor || !descriptor.configurable || !descriptor.set) continue;
+      Object.defineProperty(HTMLImageElement.prototype, property, {
+        ...descriptor,
+        set(value) {
+          descriptor.set.call(this, rewrite(String(value)));
+        },
+      });
+    }
+
+    const originalSetAttribute = HTMLImageElement.prototype.setAttribute;
+    HTMLImageElement.prototype.setAttribute = function(name, value) {
+      const attributeName = String(name).toLowerCase();
+      if (attributeName === 'src') value = rewriteImageUrl(String(value));
+      if (attributeName === 'srcset') {
+        value = rewriteImageSrcset(String(value));
+      }
+      return originalSetAttribute.call(this, name, value);
+    };
+  }
+
+  const thumbnailSources = new WeakMap();
+  let thumbnailObserver;
+  if (typeof IntersectionObserver !== 'undefined') {
+    thumbnailObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const image = entry.target;
+        if (!image.isConnected) {
+          thumbnailObserver.unobserve(image);
+          continue;
+        }
+        if (entry.isIntersecting) {
+          const sources = thumbnailSources.get(image);
+          if (!sources) continue;
+          if (sources.src !== null) image.setAttribute('src', sources.src);
+          if (sources.srcset !== null) {
+            image.setAttribute('srcset', sources.srcset);
+          }
+          thumbnailSources.delete(image);
+          continue;
+        }
+
+        if (!image.hasAttribute('src') && !image.hasAttribute('srcset')) continue;
+        thumbnailSources.set(image, {
+          src: image.getAttribute('src'),
+          srcset: image.getAttribute('srcset'),
+        });
+        image.removeAttribute('src');
+        image.removeAttribute('srcset');
+      }
+    });
+  }
+
+  const observeThumbnailImages = (root) => {
+    if (!thumbnailObserver || !root || !root.querySelectorAll) return;
+    const images = [];
+    if (root instanceof HTMLImageElement) images.push(root);
+    images.push(...root.querySelectorAll(
+        'img[src*="i.ytimg.com"], img[srcset*="i.ytimg.com"], ' +
+        'img[src*="yt3.ggpht.com"], img[srcset*="yt3.ggpht.com"], ' +
+        'img[src*="yt3.googleusercontent.com"], ' +
+        'img[srcset*="yt3.googleusercontent.com"]'));
+    for (const image of images) {
+      if (image.closest('#movie_player')) continue;
+      const src = image.getAttribute('src');
+      const srcset = image.getAttribute('srcset');
+      const optimizedSrc = src && rewriteImageUrl(src);
+      const optimizedSrcset = srcset && rewriteImageSrcset(srcset);
+      if (optimizedSrc && optimizedSrc !== src) {
+        image.setAttribute('src', optimizedSrc);
+      }
+      if (optimizedSrcset && optimizedSrcset !== srcset) {
+        image.setAttribute('srcset', optimizedSrcset);
+      }
+      thumbnailObserver.observe(image);
+    }
+  };
+
+  const getPlayerVideos = () =>
+    document.querySelectorAll('#movie_player video, video.html5-main-video');
+  const isVideoPlaying = () =>
+    [...getPlayerVideos()].some((video) => !video.paused && !video.ended);
+  const isFullscreenPlayback = () => {
+    const fullscreenElement =
+        document.fullscreenElement || document.webkitFullscreenElement;
+    if (!fullscreenElement || !isVideoPlaying()) return false;
+    if (fullscreenElement.matches('video')) return true;
+    const player = document.querySelector(
+        '#movie_player, ytd-player, .html5-video-player');
+    return !!player &&
+        (fullscreenElement === player || player.contains(fullscreenElement));
+  };
+
+  if (typeof MediaSource !== 'undefined' &&
+      typeof MediaSource.isTypeSupported === 'function') {
+    const originalIsTypeSupported = MediaSource.isTypeSupported;
+    MediaSource.isTypeSupported = function(type) {
+      if (isAv1Codec(type)) return false;
+      return originalIsTypeSupported.apply(this, arguments);
+    };
+  }
+
+  if (navigator.mediaCapabilities) {
+    const mediaCapabilities = navigator.mediaCapabilities;
+    const prototype = Object.getPrototypeOf(mediaCapabilities);
+    const descriptor = Object.getOwnPropertyDescriptor(prototype, 'decodingInfo');
+    if (descriptor && descriptor.configurable &&
+        typeof descriptor.value === 'function') {
+      Object.defineProperty(prototype, 'decodingInfo', {
+        ...descriptor,
+        value(configuration) {
+          const video = configuration && configuration.video;
+          if (video &&
+              isAv1Codec(video.contentType || video.codec || '')) {
+            return Promise.resolve({
+              supported: false,
+              smooth: false,
+              powerEfficient: false,
+            });
+          }
+          return descriptor.value.apply(this, arguments);
+        },
+      });
+    }
+  }
 
   const isTelemetryRequest = (input) => {
     const requestUrl =
@@ -115,6 +281,20 @@
   const hasPrefetchHeader = (headers) =>
     /(?:^|\s|,)prefetch(?:$|[\s,;])/i.test(
         `${headers.get('purpose') || ''} ${headers.get('sec-purpose') || ''}`);
+
+  const isVideoQueuePrefetch = (input, headers) => {
+    if (!hasPrefetchHeader(headers)) return false;
+    try {
+      if (!/\/youtubei\/v1\/next(?:\/|$)/i.test(
+              new URL(getRequestUrl(input), location.href).pathname)) {
+        return false;
+      }
+    } catch (error) {
+      console.error('Unable to inspect queued-video prefetch URL.', error);
+      return false;
+    }
+    return isVideoPlaying();
+  };
 
   const isExploreBrowseRequest = (url, body) => {
     let pathname;
@@ -234,7 +414,11 @@
     if (isTelemetryRequest(input)) {
       return makeEmptyResponse();
     }
+    const requestHeaders = new Headers(
+        init && init.headers ? init.headers :
+            input instanceof Request ? input.headers : undefined);
     if (isHeavyEndpoint(input) ||
+        isVideoQueuePrefetch(input, requestHeaders) ||
         (isYoutubeiRequest(input) && await isExplorePrefetch(input, init))) {
       return makeEmptyResponse();
     }
@@ -316,10 +500,12 @@
 
   XMLHttpRequest.prototype.send = function() {
     const state = xhrStates.get(this);
-    if (state && !state.blocked && state.filter) {
-      state.blocked = isHeavyEndpoint(state.url) ||
-          (hasPrefetchHeader(xhrHeaders.get(this)) &&
-           isExploreBrowseRequest(state.url, arguments[0]));
+    if (state && !state.blocked) {
+      state.blocked = isVideoQueuePrefetch(state.url, xhrHeaders.get(this)) ||
+          (state.filter &&
+           (isHeavyEndpoint(state.url) ||
+            (hasPrefetchHeader(xhrHeaders.get(this)) &&
+             isExploreBrowseRequest(state.url, arguments[0]))));
     }
     if (!state || (!state.blocked && !state.filter)) {
       return originalSend.apply(this, arguments);
@@ -596,31 +782,101 @@
   };
 
   const pendingFeatureNodes = new Set();
-  let featureProcessingScheduled = false;
+  const captionTrackLists = new WeakSet();
+  let featureProcessingFrame = 0;
+  let uiObserversPaused = false;
+
+  const disableCaptionTracksWhenOff = (video) => {
+    const button = document.querySelector(
+        '#movie_player .ytp-subtitles-button, ' +
+        '#movie_player button[aria-label*="Captions"]');
+    if (!button || button.getAttribute('aria-pressed') !== 'false') return;
+    for (const track of video.textTracks) track.mode = 'disabled';
+  };
+
+  const observeCaptionTracks = (root) => {
+    const videos = [];
+    if (root instanceof HTMLVideoElement) videos.push(root);
+    if (root && root.querySelectorAll) {
+      videos.push(...root.querySelectorAll('video'));
+    }
+    for (const video of videos) {
+      const tracks = video.textTracks;
+      if (!captionTrackLists.has(tracks)) {
+        captionTrackLists.add(tracks);
+        tracks.addEventListener('addtrack', () =>
+          disableCaptionTracksWhenOff(video));
+        tracks.addEventListener('change', () =>
+          disableCaptionTracksWhenOff(video));
+      }
+      disableCaptionTracksWhenOff(video);
+    }
+  };
+
   const processAddedElements = (mutations) => {
+    if (uiObserversPaused) return;
     for (const mutation of mutations) {
       for (const node of mutation.addedNodes) {
         if (node instanceof Element) pendingFeatureNodes.add(node);
       }
     }
-    if (featureProcessingScheduled || pendingFeatureNodes.size === 0) return;
-    featureProcessingScheduled = true;
-    requestAnimationFrame(() => {
-      featureProcessingScheduled = false;
+    if (featureProcessingFrame || pendingFeatureNodes.size === 0) return;
+    featureProcessingFrame = requestAnimationFrame(() => {
+      featureProcessingFrame = 0;
       const roots = [...pendingFeatureNodes];
       pendingFeatureNodes.clear();
       for (const root of roots) {
-        if (root.isConnected) hideUnwantedElements(root);
+        if (!root.isConnected) continue;
+        hideUnwantedElements(root);
+        observeThumbnailImages(root);
+        observeCaptionTracks(root);
       }
     });
   };
 
   installFeatureStyles();
   hideUnwantedElements(document.documentElement);
+  observeThumbnailImages(document);
+  observeCaptionTracks(document);
   const featureObserver = new MutationObserver(processAddedElements);
   featureObserver.observe(document, {childList: true, subtree: true});
+
+  const updateUiObserverPriority = () => {
+    const pauseObservers = isFullscreenPlayback();
+    if (pauseObservers === uiObserversPaused) return;
+    uiObserversPaused = pauseObservers;
+    if (pauseObservers) {
+      featureObserver.disconnect();
+      if (thumbnailObserver) thumbnailObserver.disconnect();
+      if (featureProcessingFrame) cancelAnimationFrame(featureProcessingFrame);
+      featureProcessingFrame = 0;
+      pendingFeatureNodes.clear();
+      return;
+    }
+    featureObserver.observe(document, {childList: true, subtree: true});
+    observeThumbnailImages(document);
+    observeCaptionTracks(document);
+    hideUnwantedElements(document.documentElement);
+  };
+
+  for (const eventName of ['play', 'pause', 'ended']) {
+    document.addEventListener(eventName, updateUiObserverPriority, true);
+  }
+  document.addEventListener('fullscreenchange', updateUiObserverPriority);
+  document.addEventListener('webkitfullscreenchange', updateUiObserverPriority);
+  document.addEventListener('click', (event) => {
+    if (!(event.target instanceof Element) ||
+        !event.target.closest(
+            '#movie_player .ytp-subtitles-button, ' +
+            '#movie_player button[aria-label*="Captions"]')) {
+      return;
+    }
+    queueMicrotask(() => observeCaptionTracks(document));
+  }, true);
+
   document.addEventListener('DOMContentLoaded', installFeatureStyles, {once: true});
   document.addEventListener('focusin', (event) => {
+    if (uiObserversPaused) return;
     const card = event.target instanceof Element && event.target.closest(
         'ytd-thumbnail, ytd-moving-thumbnail-renderer, ytd-rich-item-renderer');
     if (!card || card.closest('#movie_player')) return;
