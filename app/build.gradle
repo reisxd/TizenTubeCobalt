@@ -1,0 +1,51 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Release builds are signed with the standard Android debug keystore so that no
+// repository secret is required. The CI workflow creates the keystore when it is
+// missing and apksigner signs the APK as a last resort.
+def debugKeystore = new File(
+        System.getenv('ANDROID_DEBUG_KEYSTORE')
+                ?: "${System.getProperty('user.home')}/.android/debug.keystore")
+
+android {
+    namespace 'dev.tizentube.tv'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'dev.tizentube.tv'
+        minSdk 21
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+
+    signingConfigs {
+        release {
+            storeFile debugKeystore
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (debugKeystore.exists()) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
