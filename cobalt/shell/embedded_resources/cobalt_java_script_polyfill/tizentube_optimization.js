@@ -1,0 +1,634 @@
+(() => {
+  const telemetryPath =
+      /\/(?:api\/stats(?:\/|$)|ptracking(?:\/|$)|log_event(?:\/|$)|csi_204(?:\/|$)|qoe(?:\/|$))/i;
+  const youtubeiPath = /\/youtubei\/v1\/[a-z0-9_]+(?:\/|$)/i;
+  const heavyEndpointPath =
+      /\/youtubei\/v1\/(?:live_chat\/|get_transcript(?:\/|$)|get_comments(?:\/|$)|comment_replies(?:\/|$)|get_comment_replies(?:\/|$)|get_shopping_items(?:\/|$)|get_super_thanks(?:\/|$))/i;
+  const filterableResponsePath =
+      /\/youtubei\/v1\/(?:browse|next|player|search|guide|navigation|account_menu)(?:\/|$)/i;
+  const blockedRenderers = new Set([
+    'backstagePostRenderer',
+    'backstagePostThreadRenderer',
+    'breakingNewsRenderer',
+    'breakingNewsShelfRenderer',
+    'clipCreationRenderer',
+    'clipSectionRenderer',
+    'commentsEntryPointHeaderRenderer',
+    'commentsEntryPointTeaserRenderer',
+    'commentsRenderer',
+    'commentThreadRenderer',
+    'donationShelfRenderer',
+    'gameCardRenderer',
+    'gameDetailsRenderer',
+    'gameShelfRenderer',
+    'liveChatItemRenderer',
+    'liveChatRenderer',
+    'liveChatTickerRenderer',
+    'macroMarkersListItemRenderer',
+    'mealbarPromoRenderer',
+    'newsShelfRenderer',
+    'playableRenderer',
+    'playablesSectionRenderer',
+    'pollRenderer',
+    'productDetailsRenderer',
+    'productListRenderer',
+    'reelShelfRenderer',
+    'shortsLockupRenderer',
+    'shortsLockupViewModel',
+    'shortsShelfRenderer',
+    'shoppingButtonRenderer',
+    'shoppingProductRenderer',
+    'shoppingShelfRenderer',
+    'sponsorshipsHeaderRenderer',
+    'sponsorshipsOfferRenderer',
+    'superChatRenderer',
+    'superStickerRenderer',
+    'superThanksRenderer',
+    'transcriptRenderer',
+    'transcriptSearchPanelRenderer',
+    'upsellDialogRenderer',
+    'videoWatermark',
+    'watermarkRenderer',
+  ]);
+  const blockedBrowseIds = new Set([
+    'FEshorts',
+    'FEmovies_and_tv',
+    'FEfilms',
+    'FEnews',
+    'FEnewsstand',
+    'FEpodcasts',
+    'FEmusic_podcasts',
+  ]);
+  const blockedLabel =
+      /\bshorts\b|movies?\s*(?:&|and)\s*tv|filmes?\s*(?:&|e)\s*tv|\bnews\b|notícias?|noticias|\bpodcasts?\b|breaking\s+news|notícias?\s+de\s+última\s+hora|noticias?\s+de\s+ultima\s+hora|\bplayables?\b|\binstant\s+games?\b|jogos?\s+instantâneos|\bcomments?\b|comentários?|transcript|transcrição|chapters?|capítulos?|about|\bsobre\b|descrição\s+expandida|\bshopping\b|products?\s+in\s+this\s+video|produtos?\s+neste\s+vídeo|super\s+thanks|vale[uú]\s+demais|super\s+chat|\bclips?\b|clipes?|youtube\s+premium|experimente\s+grátis|try\s+premium/i;
+  const dropValue = Symbol('dropValue');
+
+  const isTelemetryRequest = (input) => {
+    const requestUrl =
+        typeof input === 'string'
+            ? input
+            : input && typeof input.url === 'string' ? input.url : String(input);
+    if (!requestUrl) return false;
+
+    try {
+      return telemetryPath.test(new URL(requestUrl, location.href).pathname);
+    } catch (error) {
+      console.error('Unable to inspect request URL for telemetry filtering.', error);
+      return false;
+    }
+  };
+
+  const getRequestUrl = (input) =>
+    typeof input === 'string'
+        ? input
+        : input && typeof input.url === 'string' ? input.url : String(input);
+
+  const isYoutubeiRequest = (input) => {
+    try {
+      return youtubeiPath.test(new URL(getRequestUrl(input), location.href).pathname);
+    } catch (error) {
+      console.error('Unable to inspect request URL for YouTube API filtering.', error);
+      return false;
+    }
+  };
+
+  const isFilterableResponse = (input) => {
+    try {
+      return filterableResponsePath.test(
+          new URL(getRequestUrl(input), location.href).pathname);
+    } catch (error) {
+      console.error('Unable to inspect response URL for feature filtering.', error);
+      return false;
+    }
+  };
+
+  const isHeavyEndpoint = (input) => {
+    try {
+      return heavyEndpointPath.test(
+          new URL(getRequestUrl(input), location.href).pathname);
+    } catch (error) {
+      console.error('Unable to inspect API endpoint for feature filtering.', error);
+      return false;
+    }
+  };
+
+  const hasPrefetchHeader = (headers) =>
+    /(?:^|\s|,)prefetch(?:$|[\s,;])/i.test(
+        `${headers.get('purpose') || ''} ${headers.get('sec-purpose') || ''}`);
+
+  const isExploreBrowseRequest = (url, body) => {
+    let pathname;
+    try {
+      pathname = new URL(url, location.href).pathname;
+    } catch (error) {
+      console.error('Unable to inspect prefetch URL.', error);
+      return false;
+    }
+    return /\/youtubei\/v1\/browse$/i.test(pathname) &&
+        /"browseId"\s*:\s*"(?:FEexplore|FEtrending)"/i.test(body);
+  };
+
+  const isExplorePrefetch = async (input, init) => {
+    const headers = new Headers(
+        init && init.headers ? init.headers :
+            input instanceof Request ? input.headers : undefined);
+    if (!hasPrefetchHeader(headers)) {
+      return false;
+    }
+
+    let body = init && init.body || '';
+    if (!body && input instanceof Request) {
+      try {
+        body = await input.clone().text();
+      } catch (error) {
+        console.warn('Unable to inspect YouTube prefetch request body.', error);
+        return false;
+      }
+    }
+    return isExploreBrowseRequest(getRequestUrl(input), body);
+  };
+
+  const hasBlockedLabel = (node) => {
+    const navigationItem =
+        !!(node.navigationEndpoint || node.guideEntryRenderer ||
+           node.tabRenderer || node.pivotButtonRenderer);
+    const sectionItem = Object.keys(node).some(
+        (key) => /(?:shelf|section|module|carousel|banner|tab|guideEntry)/i.test(key));
+    if (!navigationItem && !sectionItem) return false;
+
+    const textParts = [];
+    const visit = (value, depth) => {
+      if (depth > 4 || textParts.join(' ').length > 512) return;
+      if (typeof value === 'string') {
+        textParts.push(value);
+        return;
+      }
+      if (!value || typeof value !== 'object') return;
+      for (const [key, child] of Object.entries(value)) {
+        if (/^(?:title|headerText|headline|label|accessibility|simpleText|text|tooltip|browseId)$/i.test(key)) {
+          visit(child, depth + 1);
+        } else if (depth < 2 && child && typeof child === 'object') {
+          visit(child, depth + 1);
+        }
+      }
+    };
+    visit(node, 0);
+
+    const browseId = node.navigationEndpoint &&
+        node.navigationEndpoint.browseEndpoint &&
+        node.navigationEndpoint.browseEndpoint.browseId;
+    return (browseId && blockedBrowseIds.has(browseId)) ||
+        blockedLabel.test(textParts.join(' '));
+  };
+
+  const sanitizeNode = (node, key) => {
+    if (blockedRenderers.has(key)) return dropValue;
+    if (!node || typeof node !== 'object') return node;
+    if (hasBlockedLabel(node)) return dropValue;
+
+    let changed = false;
+    if (Array.isArray(node)) {
+      const filtered = [];
+      for (const item of node) {
+        const result = sanitizeNode(item, '');
+        if (result === dropValue) {
+          changed = true;
+        } else {
+          filtered.push(result);
+        }
+      }
+      if (!changed) return node;
+      return filtered;
+    }
+
+    for (const [childKey, child] of Object.entries(node)) {
+      const result = sanitizeNode(child, childKey);
+      if (result === dropValue) {
+        delete node[childKey];
+        changed = true;
+      } else if (result !== child) {
+        node[childKey] = result;
+        changed = true;
+      }
+    }
+    if (changed && Object.keys(node).length === 0) return dropValue;
+    return node;
+  };
+
+  const sanitizeJsonText = (text) => {
+    try {
+      const data = JSON.parse(text);
+      const sanitized = sanitizeNode(data, '');
+      return sanitized === dropValue ? '{}' : JSON.stringify(sanitized);
+    } catch (error) {
+      console.warn('Unable to filter a YouTube API JSON response.', error);
+      return text;
+    }
+  };
+
+  const makeEmptyResponse = () =>
+    new Response(null, {status: 204, statusText: 'No Content'});
+
+  const originalFetch = window.fetch;
+  window.fetch = async function(input, init) {
+    if (isTelemetryRequest(input)) {
+      return makeEmptyResponse();
+    }
+    if (isHeavyEndpoint(input) ||
+        (isYoutubeiRequest(input) && await isExplorePrefetch(input, init))) {
+      return makeEmptyResponse();
+    }
+    const response = await originalFetch.call(this, input, init);
+    if (!isFilterableResponse(input) || !response.ok ||
+        response.headers.get('content-type')?.includes('json') !== true) {
+      return response;
+    }
+
+    const originalText = await response.clone().text();
+    const filteredText = sanitizeJsonText(originalText);
+    if (filteredText === originalText) return response;
+
+    const headers = new Headers(response.headers);
+    headers.delete('content-encoding');
+    headers.delete('content-length');
+    return new Response(filteredText, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  };
+
+  const xhrStates = new WeakMap();
+  const xhrOverrides = new WeakMap();
+  const xhrHeaders = new WeakMap();
+  const originalOpen = XMLHttpRequest.prototype.open;
+  const originalSetRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
+  const originalSend = XMLHttpRequest.prototype.send;
+  const originalAbort = XMLHttpRequest.prototype.abort;
+  const xhrOverrideNames = [
+    'readyState',
+    'status',
+    'statusText',
+    'responseURL',
+    'responseText',
+    'response',
+    'getAllResponseHeaders',
+    'getResponseHeader',
+  ];
+
+  const restoreXhrOverrides = (xhr) => {
+    const descriptors = xhrOverrides.get(xhr);
+    if (!descriptors) return;
+
+    for (const [name, descriptor] of Object.entries(descriptors)) {
+      if (descriptor) {
+        Object.defineProperty(xhr, name, descriptor);
+      } else {
+        delete xhr[name];
+      }
+    }
+    xhrOverrides.delete(xhr);
+  };
+
+  XMLHttpRequest.prototype.open = function(method, url, async) {
+    const previousState = xhrStates.get(this);
+    if (previousState && previousState.timer) clearTimeout(previousState.timer);
+    restoreXhrOverrides(this);
+
+    const blocked = isTelemetryRequest(url) || isHeavyEndpoint(url);
+    const result = originalOpen.apply(this, arguments);
+    xhrStates.set(this, {
+      blocked,
+      filter: !blocked && isFilterableResponse(url),
+      async: async !== false,
+      url,
+    });
+    xhrHeaders.set(this, new Headers());
+    return result;
+  };
+
+  XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+    const result = originalSetRequestHeader.apply(this, arguments);
+    const headers = xhrHeaders.get(this);
+    if (headers) headers.append(name, value);
+    return result;
+  };
+
+  XMLHttpRequest.prototype.send = function() {
+    const state = xhrStates.get(this);
+    if (state && !state.blocked && state.filter) {
+      state.blocked = isHeavyEndpoint(state.url) ||
+          (hasPrefetchHeader(xhrHeaders.get(this)) &&
+           isExploreBrowseRequest(state.url, arguments[0]));
+    }
+    if (!state || (!state.blocked && !state.filter)) {
+      return originalSend.apply(this, arguments);
+    }
+
+    const xhr = this;
+    if (!state.blocked) {
+      const responseTextDescriptor =
+          Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'responseText');
+      const responseDescriptor =
+          Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'response');
+      const originalDescriptors = {};
+      if (responseTextDescriptor) {
+        originalDescriptors.responseText =
+            Object.getOwnPropertyDescriptor(xhr, 'responseText');
+      }
+      if (responseDescriptor) {
+        originalDescriptors.response =
+            Object.getOwnPropertyDescriptor(xhr, 'response');
+      }
+      xhrOverrides.set(xhr, originalDescriptors);
+      if (responseTextDescriptor && responseTextDescriptor.get) {
+        let cachedRawText;
+        let cachedFilteredText;
+        Object.defineProperty(xhr, 'responseText', {
+          configurable: true,
+          get: () => {
+            const text = responseTextDescriptor.get.call(xhr);
+            if (xhr.readyState !== XMLHttpRequest.DONE ||
+                typeof text !== 'string' || text.length === 0) {
+              return text;
+            }
+            if (text !== cachedRawText) {
+              cachedRawText = text;
+              cachedFilteredText = sanitizeJsonText(text);
+            }
+            return cachedFilteredText;
+          },
+        });
+      }
+      if (responseDescriptor && responseDescriptor.get) {
+        let cachedRawResponse;
+        let cachedResponse;
+        let cachedRawText;
+        let cachedFilteredText;
+        Object.defineProperty(xhr, 'response', {
+          configurable: true,
+          get: () => {
+            const response = responseDescriptor.get.call(xhr);
+            if (xhr.readyState !== XMLHttpRequest.DONE) {
+              return response;
+            }
+            if (typeof response === 'string') {
+              if (response !== cachedRawText) {
+                cachedRawText = response;
+                cachedFilteredText = sanitizeJsonText(response);
+              }
+              return cachedFilteredText;
+            }
+            if (xhr.responseType !== 'json' || !response || typeof response !== 'object') {
+              return response;
+            }
+            if (response !== cachedRawResponse) {
+              cachedRawResponse = response;
+              cachedResponse = sanitizeNode(response, '') === dropValue
+                  ? {}
+                  : response;
+            }
+            return cachedResponse;
+          },
+        });
+      }
+      return originalSend.apply(this, arguments);
+    }
+
+    const originalDescriptors = {};
+    for (const name of xhrOverrideNames) {
+      originalDescriptors[name] = Object.getOwnPropertyDescriptor(xhr, name);
+    }
+    xhrOverrides.set(xhr, originalDescriptors);
+    let responseValue;
+    Object.defineProperties(xhr, {
+      readyState: {configurable: true, get: () => XMLHttpRequest.DONE},
+      status: {configurable: true, get: () => 204},
+      statusText: {configurable: true, get: () => 'No Content'},
+      responseURL: {configurable: true, get: () => ''},
+      responseText: {
+        configurable: true,
+        get: () => {
+          if (xhr.responseType && xhr.responseType !== 'text') {
+            throw new DOMException(
+                'responseText is unavailable for this responseType.',
+                'InvalidStateError');
+          }
+          return '';
+        },
+      },
+      response: {
+        configurable: true,
+        get: () => {
+          switch (xhr.responseType) {
+            case 'arraybuffer':
+              responseValue = responseValue || new ArrayBuffer(0);
+              break;
+            case 'blob':
+              responseValue = responseValue || new Blob([]);
+              break;
+            case 'json':
+            case 'document':
+              responseValue = null;
+              break;
+            default:
+              responseValue = '';
+          }
+          return responseValue;
+        },
+      },
+      getAllResponseHeaders: {
+        configurable: true,
+        value: () => '',
+      },
+      getResponseHeader: {
+        configurable: true,
+        value: () => null,
+      },
+    });
+
+    const dispatchCompletion = () => {
+      if (xhrStates.get(xhr) !== state || state.cancelled) return;
+      state.timer = null;
+      xhr.dispatchEvent(new Event('readystatechange'));
+      xhr.dispatchEvent(new Event('load'));
+      xhr.dispatchEvent(new Event('loadend'));
+    };
+    if (state.async) {
+      state.timer = setTimeout(dispatchCompletion, 0);
+    } else {
+      dispatchCompletion();
+    }
+  };
+
+  XMLHttpRequest.prototype.abort = function() {
+    const state = xhrStates.get(this);
+    if (state && state.timer) clearTimeout(state.timer);
+    if (state && (state.blocked || state.filter)) {
+      state.cancelled = true;
+      restoreXhrOverrides(this);
+      xhrStates.delete(this);
+    }
+    return originalAbort.apply(this, arguments);
+  };
+
+  const installAnimationHints = () => {
+    if (!document.documentElement) return false;
+
+    const style = document.createElement('style');
+    style.textContent = `
+      ytd-app,
+      ytd-browse,
+      ytd-watch-flexy,
+      ytd-rich-grid-renderer,
+      #player {
+        transform: translateZ(0);
+        backface-visibility: hidden;
+      }
+
+      [focused],
+      .focused,
+      :focus {
+        will-change: transform, opacity;
+      }
+    `;
+    document.documentElement.appendChild(style);
+    return true;
+  };
+
+  if (!installAnimationHints()) {
+    const observer = new MutationObserver(() => {
+      if (installAnimationHints()) observer.disconnect();
+    });
+    observer.observe(document, {childList: true, subtree: true});
+  }
+
+  const featureSelectors = [
+    'ytd-reel-shelf-renderer',
+    'ytm-reel-shelf-renderer',
+    'ytd-shorts',
+    'ytd-live-chat-frame',
+    'ytd-live-chat-frame-renderer',
+    'yt-live-chat-renderer',
+    'yt-live-chat-reaction-control-panel-overlay-view-model',
+    'ytd-comments',
+    '#comments',
+    'ytd-engagement-panel-section-list-renderer[target-id*="comments"]',
+    'ytd-merch-shelf-renderer',
+    'ytd-shopping-button-renderer',
+    'ytd-shopping-product-renderer',
+    '.ytp-watermark',
+    '.ytp-sponsorships-button',
+    '.ytp-donate-button',
+    '.ytp-ambient-light',
+    '.ytp-cinematic-container',
+    '#cinematics',
+    'ytd-transcript-renderer',
+    'ytd-engagement-panel-section-list-renderer[target-id*="transcript"]',
+    'ytd-engagement-panel-section-list-renderer[target-id*="description"]',
+    '[aria-label*="Super Thanks" i]',
+    '[aria-label*="Valeu demais" i]',
+    '[title*="Super Chat" i]',
+    '[aria-label*="Super Chat" i]',
+    'ytd-mealbar-promo-renderer',
+    'ytd-popup-container ytd-mealbar-promo-renderer',
+    '[class*="inline-preview"]',
+    '[class*="preview-player"]',
+    'ytd-video-preview',
+    '.ytp-inline-preview',
+    'ytd-search-suggestion-renderer img',
+    'ytd-search-suggestion-renderer yt-img-shadow',
+  ];
+
+  const installFeatureStyles = () => {
+    if (!document.documentElement ||
+        document.getElementById('tizentube-feature-filter-styles')) {
+      return;
+    }
+    const style = document.createElement('style');
+    style.id = 'tizentube-feature-filter-styles';
+    style.textContent =
+        `${featureSelectors.join(',\n')} { display: none !important; }` +
+        '\n#movie_player .ytp-clip-button, #movie_player button[aria-label*="Clip"] {' +
+        'display: none !important; }';
+    document.documentElement.appendChild(style);
+  };
+
+  const getFeatureLabel = (element) => {
+    const text = element.getAttribute('aria-label') ||
+        element.getAttribute('title') || element.textContent || '';
+    return text.replace(/\s+/g, ' ').trim().slice(0, 256);
+  };
+
+  const isFeatureSection = (element) =>
+    /(?:shelf|section|module|carousel|banner|upsell|mealbar|community|post|popup)/i
+        .test(element.tagName) ||
+    element.matches(
+        '[data-feature], [data-content-type], ytd-guide-entry-renderer, ' +
+        'ytd-mini-guide-entry-renderer, ytd-tab-renderer, ytd-pivot-button-renderer');
+
+  const hideUnwantedElements = (root) => {
+    if (!(root instanceof Element)) return;
+    const candidates = [root, ...root.querySelectorAll(
+        'ytd-rich-section-renderer, ytd-rich-shelf-renderer, ' +
+        'ytd-guide-entry-renderer, ytd-mini-guide-entry-renderer, ' +
+        'ytd-tab-renderer, ytd-pivot-button-renderer, ' +
+        'ytd-thumbnail, ytd-moving-thumbnail-renderer, ytd-popup-container, ' +
+        'ytd-mealbar-promo-renderer')];
+
+    for (const element of candidates) {
+      if (isFeatureSection(element) && blockedLabel.test(getFeatureLabel(element))) {
+        element.hidden = true;
+        element.inert = true;
+        continue;
+      }
+
+      const card = element.closest(
+          'ytd-thumbnail, ytd-moving-thumbnail-renderer, ytd-rich-item-renderer');
+      if (!card || card.closest('#movie_player')) continue;
+      for (const preview of card.querySelectorAll('video')) {
+        preview.pause();
+        preview.removeAttribute('autoplay');
+        preview.muted = true;
+        preview.hidden = true;
+      }
+    }
+  };
+
+  const pendingFeatureNodes = new Set();
+  let featureProcessingScheduled = false;
+  const processAddedElements = (mutations) => {
+    for (const mutation of mutations) {
+      for (const node of mutation.addedNodes) {
+        if (node instanceof Element) pendingFeatureNodes.add(node);
+      }
+    }
+    if (featureProcessingScheduled || pendingFeatureNodes.size === 0) return;
+    featureProcessingScheduled = true;
+    requestAnimationFrame(() => {
+      featureProcessingScheduled = false;
+      const roots = [...pendingFeatureNodes];
+      pendingFeatureNodes.clear();
+      for (const root of roots) {
+        if (root.isConnected) hideUnwantedElements(root);
+      }
+    });
+  };
+
+  installFeatureStyles();
+  hideUnwantedElements(document.documentElement);
+  const featureObserver = new MutationObserver(processAddedElements);
+  featureObserver.observe(document, {childList: true, subtree: true});
+  document.addEventListener('DOMContentLoaded', installFeatureStyles, {once: true});
+  document.addEventListener('focusin', (event) => {
+    const card = event.target instanceof Element && event.target.closest(
+        'ytd-thumbnail, ytd-moving-thumbnail-renderer, ytd-rich-item-renderer');
+    if (!card || card.closest('#movie_player')) return;
+    for (const preview of card.querySelectorAll('video')) {
+      preview.pause();
+      preview.removeAttribute('autoplay');
+      preview.muted = true;
+      preview.hidden = true;
+    }
+  }, true);
+})();
