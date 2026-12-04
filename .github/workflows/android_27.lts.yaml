@@ -112,8 +112,19 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$RUNNER_TEMP/depot_tools:$PATH"
-          gclient config --unmanaged --name=. "$(git config --get remote.origin.url)"
-          gclient sync -D --shallow --force --reset
+          workspace="$(pwd)"
+          solution="$(basename "${workspace}")"
+          # gclient rejects --name values with path components ('.', '..'), so
+          # run it from the parent directory and name the solution after the
+          # checkout folder, which is the layout gclient expects.
+          cd "$(dirname "${workspace}")"
+          gclient config --unmanaged --name="${solution}" \
+            "$(git -C "${workspace}" config --get remote.origin.url)"
+          # DEPS only pulls the Android SDK/NDK when target_os is declared.
+          echo "target_os = ['android']" >> .gclient
+          gclient validate
+          gclient sync --shallow --no-history --force
+          cd "${workspace}"
           for p in third_party/android_sdk/public third_party/android_toolchain/ndk; do
             if [ -d "$p" ]; then
               echo "OK: $p"
