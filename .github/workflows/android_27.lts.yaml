@@ -64,6 +64,11 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Check polyfill syntax
+        run: |
+          node --check \
+            cobalt/shell/embedded_resources/cobalt_java_script_polyfill/tizentube_optimization.js
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -118,12 +123,14 @@ jobs:
           export PATH="$RUNNER_TEMP/depot_tools:$PATH"
           out_dir="out/${PLATFORM}_${CONFIG}"
           cobalt/build/gn.py -p "${PLATFORM}" -C "${CONFIG}" --no-rbe
-          # Appended after the platform args import so these win.
-          printf '\n# CI overrides\ncc_wrapper = "ccache"\nconcurrent_links = 1\n' \
+          # Appended after the platform args import so these win. The qa config
+          # sets is_official_build, which turns ThinLTO on for Android; on a
+          # 4 vCPU/16 GB runner that is what kills the link step.
+          printf '\n# CI overrides\ncc_wrapper = "ccache"\nconcurrent_links = 1\nuse_thin_lto = false\nsymbol_level = 0\n' \
             >> "${out_dir}/args.gn"
           gn gen "${out_dir}"
           gn args --list --short --overrides-only "${out_dir}" \
-            | grep -E '^(cc_wrapper|concurrent_links)'
+            | grep -E '^(cc_wrapper|concurrent_links|use_thin_lto|symbol_level)'
 
       - name: Build Cobalt APK
         run: |
