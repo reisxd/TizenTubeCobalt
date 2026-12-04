@@ -32,8 +32,10 @@
     document.addEventListener('DOMContentLoaded', installConnectionHints, {once: true});
   }
 
+  // watchtime (watch history) and playback stats stay enabled: blocking them
+  // breaks resume/history, which the TV UI depends on.
   const telemetryPath =
-      /\/(?:api\/stats(?:\/|$)|ptracking(?:\/|$)|log_event(?:\/|$)|csi_204(?:\/|$)|qoe(?:\/|$)|visibility(?:\/|$)|impression(?:\/|$))/i;
+      /\/(?:api\/stats(?:\/(?!watchtime(?:\/|$)|playback(?:\/|$))|$)|ptracking(?:\/|$)|log_event(?:\/|$)|csi_204(?:\/|$)|qoe(?:\/|$)|visibility(?:\/|$)|impression(?:\/|$))/i;
   const youtubeiPath = /\/youtubei\/v1\/[a-z0-9_]+(?:\/|$)/i;
   const heavyEndpointPath =
       /\/youtubei\/v1\/(?:live_chat\/|get_transcript(?:\/|$)|get_comments(?:\/|$)|comment_replies(?:\/|$)|get_comment_replies(?:\/|$)|get_shopping_items(?:\/|$)|get_super_thanks(?:\/|$))/i;
@@ -1257,4 +1259,162 @@
   for (const eventName of ['yt-navigate-finish', 'yt-page-data-updated']) {
     window.addEventListener(eventName, scheduleOrphanCleanup, {passive: true});
   }
+
+  // ---------------------------------------------------------------------------
+  // CPU/network layer: drops tracking traffic before it reaches the network and
+  // throttles periodic tracker timers. requestAnimationFrame, input handling,
+  // Leanback flags and hardware acceleration are left untouched.
+  // ---------------------------------------------------------------------------
+  const networkStats = {
+    blockedRequests: 0,
+    blockedBeacons: 0,
+    throttledIntervals: 0,
+    disabledFlags: 0,
+  };
+  window.__tizentubeNetwork = networkStats;
+
+  const BLOCKED_HOSTS = new Set(['google.com']);
+  // watchtime (history) and playback stats are explicitly allowed.
+  const ALLOWED_STATS_PATH = /\/api\/stats\/(?:watchtime|playback)(?:\/|$)/i;
+  const BLOCKED_PATH =
+      /\/(?:api\/stats(?:\/|$)|youtubei\/v1\/log_event(?:\/|$)|ptracking(?:\/|$)|error_204(?:\/|$))/i;
+
+  const isBlockedNetworkRequest = (input) => {
+    const rawUrl = getRequestUrl(input);
+    if (!rawUrl) return false;
+    let url;
+    try {
+      url = new URL(rawUrl, location.href);
+    } catch (error) {
+      return false;
+    }
+    if (ALLOWED_STATS_PATH.test(url.pathname)) return false;
+    if (BLOCKED_HOSTS.has(url.hostname)) return true;
+    return BLOCKED_PATH.test(url.pathname);
+  };
+
+  const previousFetch = window.fetch;
+  window.fetch = function(input, init) {
+    if (isBlockedNetworkRequest(input)) {
+      networkStats.blockedRequests += 1;
+      return Promise.resolve(makeEmptyResponse());
+    }
+    return previousFetch.apply(this, arguments);
+  };
+
+  const previousXhrOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(method, url) {
+    const result = previousXhrOpen.apply(this, arguments);
+    const state = xhrStates.get(this);
+    if (state && !state.blocked && isBlockedNetworkRequest(url)) {
+      state.blocked = true;
+      networkStats.blockedRequests += 1;
+    }
+    return result;
+  };
+
+  if (typeof navigator !== 'undefined' &&
+      typeof navigator.sendBeacon === 'function') {
+    const originalSendBeacon = navigator.sendBeacon.bind(navigator);
+    navigator.sendBeacon = function(url, data) {
+      if (isBlockedNetworkRequest(url)) {
+        networkStats.blockedBeacons += 1;
+        return true;
+      }
+      return originalSendBeacon(url, data);
+    };
+  }
+
+  // Diagnostic experiment flags are switched off by name; Leanback/UI/media
+  // flags are preserved. Numbers are left alone: forcing batching counters to
+  // zero would increase traffic instead of reducing it.
+  const DIAGNOSTIC_FLAG = /(?:log|debug|trace|telemetry|metric|perf|qoe|beacon|ping|stats|heartbeat)/i;
+  const PRESERVED_FLAG =
+      /(?:leanback|tv|hardware|media|playback|codec|video|audio|ui|animation|touch|remote|spatial|hdr|drm|buffer|preload)/i;
+  const PINNED_FLAGS = {
+    // true would disable YouTube's lazy image loading and force every thumbnail
+    // to decode eagerly, which fights the 2 GB memory budget.
+    DISABLE_YT_IMG_DELAY_LOADING: false,
+  };
+
+  const sanitizeExperimentFlags = (flags) => {
+    if (!flags || typeof flags !== 'object') return flags;
+    for (const [key, value] of Object.entries(PINNED_FLAGS)) {
+      if (key in flags && flags[key] !== value) {
+        flags[key] = value;
+        networkStats.disabledFlags += 1;
+      }
+    }
+    for (const key of Object.keys(flags)) {
+      if (key in PINNED_FLAGS || PRESERVED_FLAG.test(key)) continue;
+      if (!DIAGNOSTIC_FLAG.test(key)) continue;
+      if (typeof flags[key] !== 'boolean' || flags[key] === false) continue;
+      flags[key] = false;
+      networkStats.disabledFlags += 1;
+    }
+    return flags;
+  };
+
+  let ytcfgPatched = false;
+  const applyYtcfgOverrides = () => {
+    const ytcfg = window.ytcfg;
+    if (ytcfg && typeof ytcfg.set === 'function' && !ytcfgPatched) {
+      ytcfgPatched = true;
+      const originalSet = ytcfg.set.bind(ytcfg);
+      ytcfg.set = function(data) {
+        if (data && typeof data === 'object' && data.EXPERIMENT_FLAGS) {
+          sanitizeExperimentFlags(data.EXPERIMENT_FLAGS);
+        }
+        return originalSet(data);
+      };
+      const current = typeof ytcfg.get === 'function' ?
+          ytcfg.get('EXPERIMENT_FLAGS') : null;
+      if (current) {
+        sanitizeExperimentFlags(current);
+        try {
+          originalSet({EXPERIMENT_FLAGS: current});
+        } catch (error) {
+          // Older ytcfg builds reject late writes; the local object is already
+          // sanitized.
+        }
+      }
+    }
+    const ytConfig = window.yt && window.yt.config_;
+    if (ytConfig && ytConfig.EXPERIMENT_FLAGS) {
+      sanitizeExperimentFlags(ytConfig.EXPERIMENT_FLAGS);
+    }
+    return ytcfgPatched;
+  };
+  applyYtcfgOverrides();
+  for (const delay of [0, 500, 1500, 3000]) {
+    setTimeout(applyYtcfgOverrides, delay);
+  }
+
+  // Only periodic callbacks whose source looks like tracking are slowed down,
+  // and small intervals are also stretched while the page is hidden.
+  const TRACKER_TIMER =
+      /(?:logEvent|sendLog|flushLog|ptracking|beacon|telemetry|heartbeat|metrics|qoe)/i;
+  const originalSetInterval = window.setInterval;
+  window.setInterval = function(handler, delay, ...args) {
+    let effectiveDelay = delay === undefined ? 0 : Number(delay);
+    if (typeof handler === 'function' && Number.isFinite(effectiveDelay) &&
+        effectiveDelay > 0) {
+      let source = '';
+      try {
+        source = Function.prototype.toString.call(handler);
+      } catch (error) {
+        source = '';
+      }
+      const isTracker = TRACKER_TIMER.test(source);
+      const hidden = document.hidden === true;
+      if (isTracker || (hidden && effectiveDelay < 1000)) {
+        const throttled = Math.min(effectiveDelay * 4, 60000);
+        if (throttled > effectiveDelay) {
+          effectiveDelay = throttled;
+          networkStats.throttledIntervals += 1;
+        }
+      }
+    }
+    return originalSetInterval.call(this, handler, effectiveDelay, ...args);
+  };
 })();
