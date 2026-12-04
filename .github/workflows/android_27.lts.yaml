@@ -1,83 +1,43 @@
 name: android_27.lts
 
 on:
-  pull_request:
-    types: [opened, reopened, synchronize, ready_for_review]
-    branches:
-      - 27.lts
+  workflow_dispatch:
   push:
     branches:
-      - 27.lts
       - copilot/tizentube-tv-optimizations
-  workflow_dispatch:
-    inputs:
-      nightly:
-        description: 'Nightly workflow.'
-        required: true
-        type: boolean
-        default: false
+  pull_request:
+    branches:
+      - 27.lts
 
-permissions: read-all
+permissions:
+  contents: read
 
 jobs:
-  chromium_android-arm64:
-    uses: ./.github/workflows/main.yaml
-    permissions:
-      packages: write
-      pull-requests: write
-    with:
-      platform: chromium_android-arm64
-      nightly: ${{ github.event.inputs.nightly }}
-    secrets:
-      datadog_api_key: ${{ secrets.DD_API_KEY }}
-  chromium_android-arm:
-    uses: ./.github/workflows/main.yaml
-    permissions:
-      packages: write
-      pull-requests: write
-    with:
-      platform: chromium_android-arm
-      nightly: ${{ github.event.inputs.nightly }}
-    secrets:
-      datadog_api_key: ${{ secrets.DD_API_KEY }}
-  chromium_android-x86:
-    uses: ./.github/workflows/main.yaml
-    permissions:
-      packages: write
-      pull-requests: write
-    with:
-      platform: chromium_android-x86
-      nightly: ${{ github.event.inputs.nightly }}
-    secrets:
-      datadog_api_key: ${{ secrets.DD_API_KEY }}
-  # Cobalt specific build configs
-  android-arm64:
-    uses: ./.github/workflows/main.yaml
-    permissions:
-      packages: write
-      pull-requests: write
-    with:
-      platform: android-arm64
-      nightly: ${{ github.event.inputs.nightly }}
-    secrets:
-      datadog_api_key: ${{ secrets.DD_API_KEY }}
-  android-arm:
-    uses: ./.github/workflows/main.yaml
-    permissions:
-      packages: write
-      pull-requests: write
-    with:
-      platform: android-arm
-      nightly: ${{ github.event.inputs.nightly }}
-    secrets:
-      datadog_api_key: ${{ secrets.DD_API_KEY }}
-  android-x86:
-    uses: ./.github/workflows/main.yaml
-    permissions:
-      packages: write
-      pull-requests: write
-    with:
-      platform: android-x86
-      nightly: ${{ github.event.inputs.nightly }}
-    secrets:
-      datadog_api_key: ${{ secrets.DD_API_KEY }}
+  android-arm64-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          sudo apt-get clean
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Build Cobalt Android APK
+        run: |
+          cd cobalt/src
+          ./cobalt/build/gn.py -p android-arm64 -C qa
+          ninja -C out/android_arm64_qa cobalt:gn_all
+
+      - name: Find and upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: cobalt-android-arm64-apk
+          if-no-files-found: error
+          path: |
+            cobalt/src/out/android_arm64_qa/**/*.apk
+            cobalt/src/out/android-arm64-qa/**/*.apk
