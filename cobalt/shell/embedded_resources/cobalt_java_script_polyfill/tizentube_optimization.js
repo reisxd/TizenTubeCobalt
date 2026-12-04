@@ -969,4 +969,292 @@
       preview.hidden = true;
     }
   }, true);
+
+  // ---------------------------------------------------------------------------
+  // Memory manager for 2 GB Smart TVs.
+  //
+  // Keeps a deep forward buffer (up to BUFFER_AHEAD_TARGET seconds), evicts
+  // everything behind the playhead, recovers from QuotaExceededError and hints
+  // thumbnails to decode asynchronously. Nothing here changes layout, colors,
+  // transitions or animations.
+  // ---------------------------------------------------------------------------
+  const BUFFER_AHEAD_TARGET = 120;
+  const BUFFER_AHEAD_HARD_CAP = BUFFER_AHEAD_TARGET * 2;
+  const BUFFER_BEHIND_KEEP = 5;
+  const BUFFER_BEHIND_TRIGGER = 8;
+
+  const memoryStats = {
+    bufferAhead: 0,
+    maxBufferAhead: 0,
+    bufferAheadTarget: BUFFER_AHEAD_TARGET,
+    appendedBytes: 0,
+    evictions: 0,
+    quotaRecoveries: 0,
+    orphanNodesRemoved: 0,
+  };
+  window.__tizentubeMemory = memoryStats;
+
+  const trackedSourceBuffers = new Set();
+  const sourceBufferOwners = new WeakMap();
+  const trackedMediaSources = new WeakSet();
+  const watchedVideos = new WeakSet();
+  const quotaRetryPending = new WeakSet();
+
+  const currentPlayerVideo = () => {
+    for (const video of getPlayerVideos()) {
+      if (Number.isFinite(video.currentTime) && video.readyState > 0) {
+        return video;
+      }
+    }
+    return null;
+  };
+
+  const bufferedAhead = (sourceBuffer, currentTime) => {
+    const ranges = sourceBuffer.buffered;
+    for (let index = 0; index < ranges.length; index++) {
+      if (ranges.start(index) <= currentTime &&
+          currentTime <= ranges.end(index)) {
+        return ranges.end(index) - currentTime;
+      }
+    }
+    return 0;
+  };
+
+  const evictPastBuffer = (sourceBuffer, video, keepBehind) => {
+    if (!sourceBuffer || sourceBuffer.updating ||
+        sourceBuffer.buffered.length === 0) {
+      return false;
+    }
+    const currentTime = video ? video.currentTime : NaN;
+    if (!Number.isFinite(currentTime)) return false;
+    const lastEnd =
+        sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1);
+    const removeEnd = Math.min(currentTime - keepBehind, lastEnd);
+    if (removeEnd <= 0) return false;
+    if (sourceBuffer.buffered.start(0) >= removeEnd) return false;
+    try {
+      sourceBuffer.remove(0, removeEnd);
+      memoryStats.evictions += 1;
+      return true;
+    } catch (error) {
+      return false;
+    }
+  };
+
+  // Only drops data far beyond the forward window; never touches the first
+  // BUFFER_AHEAD_TARGET seconds ahead of the playhead.
+  const trimFarFuture = (sourceBuffer, video) => {
+    if (!sourceBuffer || sourceBuffer.updating ||
+        sourceBuffer.buffered.length === 0) {
+      return;
+    }
+    const currentTime = video ? video.currentTime : NaN;
+    if (!Number.isFinite(currentTime)) return;
+    const lastEnd =
+        sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1);
+    const keepUntil = currentTime + BUFFER_AHEAD_HARD_CAP;
+    if (lastEnd <= keepUntil) return;
+    try {
+      sourceBuffer.remove(keepUntil, lastEnd);
+      memoryStats.evictions += 1;
+    } catch (error) {
+      // Busy buffer; the next updateend retries.
+    }
+  };
+
+  // Evicts the past only once more than BUFFER_BEHIND_TRIGGER seconds piled up
+  // behind the playhead, leaving BUFFER_BEHIND_KEEP seconds for rewinding.
+  const enforceBehindWindow = (sourceBuffer, video) => {
+    if (!sourceBuffer || !video || sourceBuffer.buffered.length === 0) {
+      return false;
+    }
+    const behind = video.currentTime - sourceBuffer.buffered.start(0);
+    if (behind <= BUFFER_BEHIND_TRIGGER) return false;
+    return evictPastBuffer(sourceBuffer, video, BUFFER_BEHIND_KEEP);
+  };
+
+  const evictAllPast = (video) => {
+    for (const sourceBuffer of trackedSourceBuffers) {
+      enforceBehindWindow(sourceBuffer, video);
+    }
+  };
+
+  const watchVideo = (video) => {
+    if (!video || watchedVideos.has(video)) return;
+    watchedVideos.add(video);
+    video.addEventListener('timeupdate', () => {
+      if (uiObserversPaused) return;
+      evictAllPast(video);
+    }, {passive: true});
+  };
+
+  let originalAppendBuffer = null;
+
+  const retryAppendAfterQuota = (sourceBuffer, data) => {
+    if (quotaRetryPending.has(sourceBuffer)) return;
+    quotaRetryPending.add(sourceBuffer);
+    const video = currentPlayerVideo();
+    const currentTime = video ? video.currentTime : NaN;
+    const lastEnd = sourceBuffer.buffered.length > 0 ?
+        sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1) : 0;
+    const removeEnd = Number.isFinite(currentTime) ?
+        Math.min(currentTime - 1, lastEnd) : lastEnd;
+    const retry = () => {
+      quotaRetryPending.delete(sourceBuffer);
+      if (!originalAppendBuffer) return;
+      try {
+        originalAppendBuffer.call(sourceBuffer, data);
+      } catch (error) {
+        // The player surfaces its own fatal error if the retry also fails.
+      }
+    };
+    if (sourceBuffer.updating) {
+      sourceBuffer.addEventListener('updateend', retry, {once: true});
+      return;
+    }
+    if (removeEnd > 0) {
+      try {
+        sourceBuffer.remove(0, removeEnd);
+        memoryStats.quotaRecoveries += 1;
+        sourceBuffer.addEventListener('updateend', retry, {once: true});
+        return;
+      } catch (error) {
+        // Fall through and retry the append directly.
+      }
+    }
+    retry();
+  };
+
+  if (typeof SourceBuffer !== 'undefined' &&
+      typeof SourceBuffer.prototype.appendBuffer === 'function') {
+    originalAppendBuffer = SourceBuffer.prototype.appendBuffer;
+    SourceBuffer.prototype.appendBuffer = function(data) {
+      if (data && Number.isFinite(data.byteLength)) {
+        memoryStats.appendedBytes += data.byteLength;
+      }
+      try {
+        return originalAppendBuffer.call(this, data);
+      } catch (error) {
+        if (error && error.name === 'QuotaExceededError') {
+          retryAppendAfterQuota(this, data);
+          return undefined;
+        }
+        throw error;
+      }
+    };
+  }
+
+  if (typeof MediaSource !== 'undefined' &&
+      typeof MediaSource.prototype.addSourceBuffer === 'function') {
+    const originalAddSourceBuffer = MediaSource.prototype.addSourceBuffer;
+    MediaSource.prototype.addSourceBuffer = function() {
+      const sourceBuffer = originalAddSourceBuffer.apply(this, arguments);
+      trackedSourceBuffers.add(sourceBuffer);
+      sourceBufferOwners.set(sourceBuffer, this);
+      if (!trackedMediaSources.has(this)) {
+        trackedMediaSources.add(this);
+        this.addEventListener('sourceclose', () => {
+          for (const buffer of trackedSourceBuffers) {
+            if (sourceBufferOwners.get(buffer) === this) {
+              trackedSourceBuffers.delete(buffer);
+            }
+          }
+        });
+      }
+      sourceBuffer.addEventListener('updateend', () => {
+        const video = currentPlayerVideo();
+        if (!video) return;
+        const ahead = bufferedAhead(sourceBuffer, video.currentTime);
+        memoryStats.bufferAhead = ahead;
+        if (ahead > memoryStats.maxBufferAhead) {
+          memoryStats.maxBufferAhead = ahead;
+        }
+        if (!enforceBehindWindow(sourceBuffer, video)) {
+          trimFarFuture(sourceBuffer, video);
+        }
+      });
+      sourceBuffer.addEventListener('error', () => {
+        evictPastBuffer(sourceBuffer, currentPlayerVideo(), 1);
+      });
+      return sourceBuffer;
+    };
+  }
+
+  for (const video of getPlayerVideos()) watchVideo(video);
+  for (const eventName of ['play', 'loadedmetadata', 'playing']) {
+    document.addEventListener(eventName, (event) => {
+      if (event.target instanceof HTMLVideoElement) watchVideo(event.target);
+    }, true);
+  }
+
+  // Thumbnails: decoding/loading are hints only, so layout, aspect ratio and
+  // entry animations stay untouched. Offscreen sources keep being released by
+  // the thumbnail observer above.
+  const applyThumbnailHints = (root) => {
+    if (!root || !root.querySelectorAll) return;
+    const images = root instanceof HTMLImageElement ?
+        [root] : root.querySelectorAll('img');
+    for (const image of images) {
+      if (image.closest('#movie_player')) continue;
+      if (!image.hasAttribute('decoding')) {
+        image.setAttribute('decoding', 'async');
+      }
+      if (!image.hasAttribute('loading')) {
+        image.setAttribute('loading', 'lazy');
+      }
+    }
+  };
+
+  if (thumbnailObserver && typeof thumbnailObserver.observe === 'function') {
+    const originalObserve = thumbnailObserver.observe.bind(thumbnailObserver);
+    thumbnailObserver.observe = (target) => {
+      applyThumbnailHints(target);
+      return originalObserve(target);
+    };
+  }
+  applyThumbnailHints(document);
+
+  // Orphan DOM nodes: the YouTube TV SPA keeps hidden page containers around.
+  // Cleanup runs only after a navigation settles, in idle time, and never
+  // touches the player or the focused element.
+  const ORPHAN_SELECTOR = [
+    'ytlr-browse[hidden]',
+    'ytlr-watch[hidden]',
+    'ytlr-search[hidden]',
+    'ytlr-channel[hidden]',
+    'ytlr-playlist[hidden]',
+    'ytlr-guide[hidden]',
+    'ytd-browse[hidden]',
+    'ytd-watch[hidden]',
+    'ytd-search[hidden]',
+  ].join(',');
+
+  let orphanCleanupScheduled = false;
+  const removeOrphanNodes = () => {
+    let removed = 0;
+    for (const element of document.querySelectorAll(ORPHAN_SELECTOR)) {
+      if (removed >= 10) break;
+      if (!element.isConnected || element.offsetParent !== null) continue;
+      if (element.closest('#movie_player')) continue;
+      if (element.contains(document.activeElement)) continue;
+      element.remove();
+      removed += 1;
+    }
+    memoryStats.orphanNodesRemoved += removed;
+  };
+  const scheduleOrphanCleanup = () => {
+    if (orphanCleanupScheduled) return;
+    orphanCleanupScheduled = true;
+    setTimeout(() => {
+      orphanCleanupScheduled = false;
+      if (typeof requestIdleCallback === 'function') {
+        requestIdleCallback(removeOrphanNodes, {timeout: 1000});
+      } else {
+        removeOrphanNodes();
+      }
+    }, 1500);
+  };
+  for (const eventName of ['yt-navigate-finish', 'yt-page-data-updated']) {
+    window.addEventListener(eventName, scheduleOrphanCleanup, {passive: true});
+  }
 })();
