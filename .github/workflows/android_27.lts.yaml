@@ -2,6 +2,11 @@ name: android_27.lts
 
 on:
   workflow_dispatch:
+    inputs:
+      only_sync:
+        description: 'Parar apos o gclient sync para testar disco e acesso'
+        type: boolean
+        default: false
   # '**' matches every branch, including names with '/' such as
   # copilot/tizentube-tv-optimizations ('*' alone would not).
   push:
@@ -70,6 +75,7 @@ jobs:
             cobalt/shell/embedded_resources/cobalt_java_script_polyfill/tizentube_optimization.js
 
       - name: Set up JDK 17
+        if: ${{ !inputs.only_sync }}
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
@@ -83,6 +89,7 @@ jobs:
           echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
 
       - name: Install ccache
+        if: ${{ !inputs.only_sync }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ccache
@@ -118,6 +125,7 @@ jobs:
           ls third_party/android_sdk/public/build-tools
 
       - name: GN gen with ccache
+        if: ${{ !inputs.only_sync }}
         run: |
           set -euo pipefail
           export PATH="$RUNNER_TEMP/depot_tools:$PATH"
@@ -133,6 +141,7 @@ jobs:
             | grep -E '^(cc_wrapper|concurrent_links|use_thin_lto|symbol_level)'
 
       - name: Build Cobalt APK
+        if: ${{ !inputs.only_sync }}
         run: |
           set -euo pipefail
           export PATH="$RUNNER_TEMP/depot_tools:$PATH"
@@ -146,6 +155,7 @@ jobs:
       # injected by shell.cc at document start. This guards that the build
       # actually picked up the modified file.
       - name: Verify TizenTube optimizations are embedded
+        if: ${{ !inputs.only_sync }}
         run: |
           set -euo pipefail
           out_dir="out/${PLATFORM}_${CONFIG}"
@@ -160,7 +170,7 @@ jobs:
           echo "OK: tizentube_optimization.js embedded in ${apk}"
 
       - name: Upload APK
-        if: always()
+        if: ${{ always() && !inputs.only_sync }}
         uses: actions/upload-artifact@v4
         with:
           name: cobalt-android-arm64-apk
@@ -171,7 +181,7 @@ jobs:
           retention-days: 14
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: ${{ !inputs.only_sync && startsWith(github.ref, 'refs/tags/') }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -181,3 +191,11 @@ jobs:
             --generate-notes \
             || gh release upload "${GITHUB_REF_NAME}" \
                  out/${{ env.PLATFORM }}_${{ env.CONFIG }}/apks/*.apk --clobber
+
+      # Always runs, including on only_sync, so the free space left after the
+      # Cobalt checkout shows up in the job log.
+      - name: Report disk after sync
+        if: always()
+        run: |
+          df -h
+          du -sh third_party 2>/dev/null || true
