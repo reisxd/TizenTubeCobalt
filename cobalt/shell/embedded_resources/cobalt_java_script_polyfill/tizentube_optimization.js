@@ -740,7 +740,23 @@
       [focused],
       .focused,
       :focus {
-        will-change: transform, opacity;
+        will-change: transform;
+      }
+
+      /* Cards keep the default so only the focused one owns a GPU layer. */
+      ytd-thumbnail,
+      ytd-moving-thumbnail-renderer,
+      ytd-rich-item-renderer {
+        will-change: auto;
+      }
+
+      /* Real-time blur is too expensive on TV GPUs (Mali): disabled globally
+         and replaced by the opaque dark surfaces below. */
+      *,
+      *::before,
+      *::after {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
       }
 
       tp-yt-paper-dialog,
@@ -755,6 +771,15 @@
         -webkit-backdrop-filter: none !important;
         box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24) !important;
         text-shadow: none !important;
+      }
+
+      tp-yt-paper-dialog,
+      tp-yt-iron-dropdown,
+      ytd-menu-popup-renderer,
+      ytd-multi-page-menu-renderer,
+      #movie_player .ytp-popup,
+      #movie_player .ytp-settings-menu {
+        background-color: rgba(15, 15, 15, 0.92) !important;
       }
 
       yt-touch-feedback-shape,
