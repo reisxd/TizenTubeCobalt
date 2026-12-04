@@ -1,6 +1,39 @@
 (() => {
+  const installConnectionHints = () => {
+    const parent = document.head || document.documentElement;
+    if (!parent ||
+        document.querySelector('link[data-tizentube-connection-hint]')) {
+      return false;
+    }
+
+    for (const hostname of [
+      'www.youtube.com',
+      'i.ytimg.com',
+      'yt3.ggpht.com',
+      'redirector.googlevideo.com',
+    ]) {
+      const preconnect = document.createElement('link');
+      preconnect.rel = 'preconnect';
+      preconnect.href = `https://${hostname}`;
+      preconnect.crossOrigin = 'anonymous';
+      preconnect.setAttribute('data-tizentube-connection-hint', '');
+      parent.appendChild(preconnect);
+
+      const dnsPrefetch = document.createElement('link');
+      dnsPrefetch.rel = 'dns-prefetch';
+      dnsPrefetch.href = `//${hostname}`;
+      dnsPrefetch.setAttribute('data-tizentube-connection-hint', '');
+      parent.appendChild(dnsPrefetch);
+    }
+    return true;
+  };
+
+  if (!installConnectionHints()) {
+    document.addEventListener('DOMContentLoaded', installConnectionHints, {once: true});
+  }
+
   const telemetryPath =
-      /\/(?:api\/stats(?:\/|$)|ptracking(?:\/|$)|log_event(?:\/|$)|csi_204(?:\/|$)|qoe(?:\/|$))/i;
+      /\/(?:api\/stats(?:\/|$)|ptracking(?:\/|$)|log_event(?:\/|$)|csi_204(?:\/|$)|qoe(?:\/|$)|visibility(?:\/|$)|impression(?:\/|$))/i;
   const youtubeiPath = /\/youtubei\/v1\/[a-z0-9_]+(?:\/|$)/i;
   const heavyEndpointPath =
       /\/youtubei\/v1\/(?:live_chat\/|get_transcript(?:\/|$)|get_comments(?:\/|$)|comment_replies(?:\/|$)|get_comment_replies(?:\/|$)|get_shopping_items(?:\/|$)|get_super_thanks(?:\/|$))/i;
@@ -706,6 +739,25 @@
       .focused,
       :focus {
         will-change: transform, opacity;
+      }
+
+      tp-yt-paper-dialog,
+      tp-yt-iron-dropdown,
+      ytd-popup-container,
+      ytd-multi-page-menu-renderer,
+      ytd-menu-popup-renderer,
+      ytd-app-drawer,
+      #movie_player .ytp-popup,
+      #movie_player .ytp-settings-menu {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24) !important;
+        text-shadow: none !important;
+      }
+
+      yt-touch-feedback-shape,
+      tp-yt-paper-ripple {
+        display: none !important;
       }
     `;
     document.documentElement.appendChild(style);
