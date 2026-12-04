@@ -2,42 +2,15 @@ name: android_27.lts
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - copilot/tizentube-tv-optimizations
-  pull_request:
-    branches:
-      - 27.lts
 
 permissions:
   contents: read
 
 jobs:
-  android-arm64-apk:
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
-          sudo apt-get clean
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Build Cobalt Android APK
-        run: |
-          cd cobalt/src
-          ./cobalt/build/gn.py -p android-arm64 -C qa
-          ninja -C out/android_arm64_qa cobalt:gn_all
-
-      - name: Find and upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: cobalt-android-arm64-apk
-          if-no-files-found: error
-          path: |
-            cobalt/src/out/android_arm64_qa/**/*.apk
-            cobalt/src/out/android-arm64-qa/**/*.apk
+  android-arm64:
+    uses: ./.github/workflows/main.yaml
+    with:
+      platform: android-arm64
+      nightly: "false"
+      run_api_leak_detector: false
+    secrets: inherit
