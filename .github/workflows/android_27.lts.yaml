@@ -68,11 +68,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+          path: src
 
       - name: Check polyfill syntax
         run: |
           node --check \
-            cobalt/shell/embedded_resources/cobalt_java_script_polyfill/tizentube_optimization.js
+            src/cobalt/shell/embedded_resources/cobalt_java_script_polyfill/tizentube_optimization.js
 
       - name: Set up JDK 17
         if: ${{ !inputs.only_sync }}
@@ -104,7 +105,7 @@ jobs:
           path: |
             ~/.ccache
             ~/.cipd
-          key: cobalt-${{ runner.os }}-${{ hashFiles('DEPS', 'cobalt/build/configs/android-arm64/args.gn') }}
+          key: cobalt-${{ runner.os }}-${{ hashFiles('src/DEPS', 'src/cobalt/build/configs/android-arm64/args.gn') }}
           restore-keys: |
             cobalt-${{ runner.os }}-
 
@@ -112,20 +113,16 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$RUNNER_TEMP/depot_tools:$PATH"
-          workspace="$(pwd)"
-          solution="$(basename "${workspace}")"
-          # gclient rejects --name values with path components ('.', '..'), so
-          # run it from the parent directory and name the solution after the
-          # checkout folder, which is the layout gclient expects.
-          cd "$(dirname "${workspace}")"
-          gclient config --unmanaged --name="${solution}" \
-            "$(git -C "${workspace}" config --get remote.origin.url)"
+          # gclient rejects --name values with path components, and Cobalt's DEPS
+          # is written with the 'src/' prefix, so the checkout lives in src/ and
+          # gclient runs from the workspace root.
+          gclient config --unmanaged --name=src \
+            "$(git -C src config --get remote.origin.url)"
           # DEPS only pulls the Android SDK/NDK when target_os is declared.
           echo "target_os = ['android']" >> .gclient
           gclient validate
           gclient sync --shallow --no-history --force
-          cd "${workspace}"
-          for p in third_party/android_sdk/public third_party/android_toolchain/ndk; do
+          for p in src/third_party/android_sdk/public src/third_party/android_toolchain/ndk; do
             if [ -d "$p" ]; then
               echo "OK: $p"
             else
@@ -133,10 +130,11 @@ jobs:
               exit 1
             fi
           done
-          ls third_party/android_sdk/public/build-tools
+          ls src/third_party/android_sdk/public/build-tools
 
       - name: GN gen with ccache
         if: ${{ !inputs.only_sync }}
+        working-directory: src
         run: |
           set -euo pipefail
           export PATH="$RUNNER_TEMP/depot_tools:$PATH"
@@ -153,6 +151,7 @@ jobs:
 
       - name: Build Cobalt APK
         if: ${{ !inputs.only_sync }}
+        working-directory: src
         run: |
           set -euo pipefail
           export PATH="$RUNNER_TEMP/depot_tools:$PATH"
@@ -167,6 +166,7 @@ jobs:
       # actually picked up the modified file.
       - name: Verify TizenTube optimizations are embedded
         if: ${{ !inputs.only_sync }}
+        working-directory: src
         run: |
           set -euo pipefail
           out_dir="out/${PLATFORM}_${CONFIG}"
@@ -186,8 +186,8 @@ jobs:
         with:
           name: cobalt-android-arm64-apk
           path: |
-            out/${{ env.PLATFORM }}_${{ env.CONFIG }}/apks/*.apk
-            out/${{ env.PLATFORM }}_${{ env.CONFIG }}/*_apk/*.apk
+            src/out/${{ env.PLATFORM }}_${{ env.CONFIG }}/apks/*.apk
+            src/out/${{ env.PLATFORM }}_${{ env.CONFIG }}/*_apk/*.apk
           if-no-files-found: error
           retention-days: 14
 
@@ -197,11 +197,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${GITHUB_REF_NAME}" \
-            out/${{ env.PLATFORM }}_${{ env.CONFIG }}/apks/*.apk \
+            src/out/${{ env.PLATFORM }}_${{ env.CONFIG }}/apks/*.apk \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes \
             || gh release upload "${GITHUB_REF_NAME}" \
-                 out/${{ env.PLATFORM }}_${{ env.CONFIG }}/apks/*.apk --clobber
+                 src/out/${{ env.PLATFORM }}_${{ env.CONFIG }}/apks/*.apk --clobber
 
       # Always runs, including on only_sync, so the free space left after the
       # Cobalt checkout shows up in the job log.
@@ -209,4 +209,4 @@ jobs:
         if: always()
         run: |
           df -h
-          du -sh third_party 2>/dev/null || true
+          du -sh src/third_party 2>/dev/null || true
