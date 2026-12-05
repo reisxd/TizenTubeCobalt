@@ -21,8 +21,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release download -R reisxd/TizenTubeCobalt --pattern "*.apk" -O oficial.apk
-          ls -lh oficial.apk
+          gh release download -R reisxd/TizenTubeCobalt --pattern "*.apk"
+          ls -lh *.apk
+          APK_FILE=$(ls *armeabi-v7a*.apk *.apk 2>/dev/null | head -n 1)
+          echo "Selecionado: $APK_FILE"
+          cp "$APK_FILE" oficial.apk
 
       - name: Desempacotar e Injetar minhas Otimizacoes
         run: |
