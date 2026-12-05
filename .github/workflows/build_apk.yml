@@ -12,13 +12,12 @@ jobs:
       - name: Baixar meu codigo do repositorio
         uses: actions/checkout@v4
 
-      - name: Instalar ferramentas Android e Apktool
+      - name: Instalar Apktool
         run: |
-          sudo apt-get update
-          sudo apt-get install -y openjdk-17-jdk wget unzip jq python3
           sudo wget -q https://githubusercontent.com -O /usr/local/bin/apktool
-          sudo wget -q https://bitbucket.org -O /usr/local/bin/apktool.jar
-          sudo chmod +x /usr/local/bin/apktool
+          sudo wget -q https://github.com -O /usr/local/bin/apktool.jar
+          sudo chmod +x /usr/local/bin/apktool /usr/local/bin/apktool.jar
+          apktool --version
 
       - name: Baixar APK Oficial do TizenTube Cobalt
         run: |
