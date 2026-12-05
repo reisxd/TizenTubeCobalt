@@ -14,29 +14,25 @@ jobs:
 
       - name: Instalar Apktool
         run: |
-          sudo wget -q https://githubusercontent.com -O /usr/local/bin/apktool
-          sudo wget -q https://github.com -O /usr/local/bin/apktool.jar
-          sudo chmod +x /usr/local/bin/apktool /usr/local/bin/apktool.jar
-          apktool --version
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq apktool jq
 
       - name: Baixar APK Oficial do TizenTube Cobalt
         run: |
-          APK_URL=$(curl -s https://github.com | jq -r '.assets[] | select(.name | endswith(".apk")) | .browser_download_url' | head -n 1)
+          REPO="reisxd/TizenTubeCobalt"
+          API="https://github.com"
+          APK_URL=$(curl -s "$API" | jq -r '.assets[] | select(.name | endswith(".apk")) | .browser_download_url' | head -n 1)
           echo "Baixando: $APK_URL"
-          wget -q "$APK_URL" -O oficial.apk
+          curl -L -s "$APK_URL" -o oficial.apk
 
       - name: Desempacotar e Injetar minhas Otimizacoes
         run: |
           apktool d -s oficial.apk -o unpacked
           MY_JS=$(find . -maxdepth 4 -name "tizentube_optimization.js" -not -path "./unpacked/*" | head -n 1)
           echo "Meu script encontrado em: $MY_JS"
-          
-          # Substitui qualquer copia do JS dentro do APK desempacotado e salva tambem nos assets
           find unpacked -name "*optimization*.js" -exec cp "$MY_JS" {} \;
           mkdir -p unpacked/assets
           cp "$MY_JS" unpacked/assets/tizentube_optimization.js
-          
-          # Ativa largeHeap para TV TCL 2GB RAM no AndroidManifest.xml
           sed -i 's/<application /<application android:largeHeap="true" /g' unpacked/AndroidManifest.xml
 
       - name: Reempacotar e Assinar APK
