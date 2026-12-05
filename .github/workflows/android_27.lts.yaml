@@ -88,6 +88,11 @@ jobs:
             https://chromium.googlesource.com/chromium/tools/depot_tools.git \
             "$RUNNER_TEMP/depot_tools"
           echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
+          # DEPOT_TOOLS_UPDATE=0 skips the self-update, which also skips the
+          # bundled python3 bootstrap. The gn wrapper runs python-bin/python3
+          # and dies on python3_bin_reldir.txt without it.
+          source "$RUNNER_TEMP/depot_tools/bootstrap_python3"
+          bootstrap_python3
 
       - name: Install ccache
         if: ${{ !inputs.only_sync }}
