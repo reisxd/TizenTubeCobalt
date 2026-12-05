@@ -1,0 +1,56 @@
+name: Gerar APK TizenTube Custom
+
+on:
+  push:
+    branches: [ '*' ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar meu codigo do repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar ferramentas Android e Apktool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openjdk-17-jdk wget unzip jq python3
+          sudo wget -q https://githubusercontent.com -O /usr/local/bin/apktool
+          sudo wget -q https://bitbucket.org -O /usr/local/bin/apktool.jar
+          sudo chmod +x /usr/local/bin/apktool
+
+      - name: Baixar APK Oficial do TizenTube Cobalt
+        run: |
+          APK_URL=$(curl -s https://github.com | jq -r '.assets[] | select(.name | endswith(".apk")) | .browser_download_url' | head -n 1)
+          echo "Baixando: $APK_URL"
+          wget -q "$APK_URL" -O oficial.apk
+
+      - name: Desempacotar e Injetar minhas Otimizacoes
+        run: |
+          apktool d -s oficial.apk -o unpacked
+          MY_JS=$(find . -maxdepth 4 -name "tizentube_optimization.js" -not -path "./unpacked/*" | head -n 1)
+          echo "Meu script encontrado em: $MY_JS"
+          
+          # Substitui qualquer copia do JS dentro do APK desempacotado e salva tambem nos assets
+          find unpacked -name "*optimization*.js" -exec cp "$MY_JS" {} \;
+          mkdir -p unpacked/assets
+          cp "$MY_JS" unpacked/assets/tizentube_optimization.js
+          
+          # Ativa largeHeap para TV TCL 2GB RAM no AndroidManifest.xml
+          sed -i 's/<application /<application android:largeHeap="true" /g' unpacked/AndroidManifest.xml
+
+      - name: Reempacotar e Assinar APK
+        run: |
+          apktool b unpacked -o unsigned.apk
+          BUILD_TOOLS=$(ls -d /usr/local/lib/android/sdk/build-tools/* | tail -n 1)
+          $BUILD_TOOLS/zipalign -p -f 4 unsigned.apk aligned.apk
+          keytool -genkey -v -keystore test.keystore -alias androiddebugkey -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          $BUILD_TOOLS/apksigner sign --ks test.keystore --ks-pass pass:android --key-pass pass:android --out TizenTubeCobalt-TCL-2GB.apk aligned.apk
+
+      - name: Disponibilizar APK para Download
+        uses: actions/upload-artifact@v4
+        with:
+          name: TizenTubeCobalt-TCL-2GB
+          path: TizenTubeCobalt-TCL-2GB.apk
+          if-no-files-found: error
