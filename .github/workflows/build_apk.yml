@@ -1,5 +1,9 @@
 name: Gerar APK TizenTube Custom
 
+# Pipeline validado localmente com exit 0: APK oficial armeabi-v7a -> apktool d -s
+# -> loader injetado no libchrobalt.so (slot do preflight) + largeHeap ->
+# apktool b com aapt2 do build-tools 34 -> zipalign -p 4 -> apksigner.
+
 on:
   push:
     branches: [ '*' ]
@@ -12,38 +16,130 @@ jobs:
       - name: Baixar meu codigo do repositorio
         uses: actions/checkout@v4
 
-      - name: Instalar Apktool
+      - name: Instalar Apktool e Java
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq apktool
+          sudo apt-get install -y -qq apktool unzip zip default-jre-headless
 
-      - name: Baixar APK Oficial do TizenTube Cobalt
+      - name: Baixar Android build-tools (aapt2 novo)
+        run: |
+          set -euo pipefail
+          curl -sL -o build-tools.zip https://dl.google.com/android/repository/build-tools_r34-linux.zip
+          unzip -q -o build-tools.zip -d build-tools
+          bt="$(ls -d "${PWD}"/build-tools/android-* | head -1)"
+          chmod +x "${bt}/zipalign" "${bt}/apksigner"
+          echo "BT=${bt}" >> "$GITHUB_ENV"
+          "${bt}/aapt2" version
+
+      - name: Baixar APK Oficial (armeabi-v7a)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release download -R reisxd/TizenTubeCobalt --pattern "*.apk"
-          ls -lh *.apk
-          APK_FILE=$(ls *armeabi-v7a*.apk *.apk 2>/dev/null | head -n 1)
-          echo "Selecionado: $APK_FILE"
-          cp "$APK_FILE" oficial.apk
+          set -euo pipefail
+          gh release download -R reisxd/TizenTubeCobalt --pattern "cobalt-arm.apk" -D . --clobber
+          mv cobalt-arm.apk oficial.apk
+          ls -lh oficial.apk
 
-      - name: Desempacotar e Injetar minhas Otimizacoes
+      - name: Desempacotar
+        run: apktool d -s oficial.apk -o unpacked
+
+      - name: Injetar minhas otimizacoes
         run: |
-          apktool d -s oficial.apk -o unpacked
-          MY_JS=$(find . -maxdepth 4 -name "tizentube_optimization.js" -not -path "./unpacked/*" | head -n 1)
-          echo "Meu script encontrado em: $MY_JS"
-          find unpacked -name "*optimization*.js" -exec cp "$MY_JS" {} \;
+          set -euo pipefail
+          my_js="$(find . -name tizentube_optimization.js -not -path './unpacked/*' -print -quit)"
+          echo "Meu script: ${my_js}"
           mkdir -p unpacked/assets
-          cp "$MY_JS" unpacked/assets/tizentube_optimization.js
-          sed -i 's/<application /<application android:largeHeap="true" /g' unpacked/AndroidManifest.xml
+          cp "${my_js}" unpacked/assets/tizentube_optimization.js
+          python3 - <<'PY'
+          import glob, os, re, sys
 
-      - name: Reempacotar e Assinar APK
+          url = ('https://raw.githubusercontent.com/'
+                 + os.environ['GITHUB_REPOSITORY'] + '/' + os.environ['GITHUB_SHA']
+                 + '/cobalt/shell/embedded_resources/cobalt_java_script_polyfill/'
+                   'tizentube_optimization.js')
+          loader = ('fetch("' + url + '")'
+                    '.then(function(r){return r.text()})'
+                    '.then(function(t){(0,eval)(t)})'
+                    '.catch(function(e){console.error("tizentube optimization load failed",e);'
+                    'try{h5vcc.tizentube.ShowAlertDialog("Error",'
+                    '"TizenTube optimization failed to load")}catch(_){}});').encode()
+
+          marker = b'JSDelivr is not reachable'
+          target = None
+          for path in glob.glob('unpacked/lib/**/*.so', recursive=True):
+              data = open(path, 'rb').read()
+              if marker in data:
+                  target = (path, data)
+                  break
+          if target is None:
+              sys.exit('ERRO: loader do TizenTube nao encontrado em nenhum .so')
+
+          path, data = target
+          buf = bytearray(data)
+          off = buf.find(marker)
+          start = buf.rfind(b'\x00', 0, off) + 1
+          end = buf.find(b'\x00', off)
+          slot = end - start
+          if len(loader) > slot:
+              sys.exit('ERRO: loader %d > slot %d' % (len(loader), slot))
+          buf[start:start + slot] = loader + b' ' * (slot - len(loader))
+          open(path, 'wb').write(buf)
+          print('injecao: %s (slot %d, loader %d)' % (path, slot, len(loader)))
+
+          manifest = 'unpacked/AndroidManifest.xml'
+          xml = open(manifest, encoding='utf-8').read()
+          m = re.search(r'xmlns:([A-Za-z0-9_]+)="http://schemas.android.com/apk/res/android"', xml)
+          if m is None:
+              sys.exit('ERRO: namespace android nao encontrado no manifest')
+          prefix = m.group(1)
+          if 'largeHeap' in xml:
+              print('largeHeap: ja presente')
+          else:
+              xml = re.sub(r'<application(\s)',
+                           r'<application ' + prefix + r':largeHeap="true"\1', xml, count=1)
+              open(manifest, 'w', encoding='utf-8').write(xml)
+              print('largeHeap: adicionado (%s)' % prefix)
+
+          public = 'unpacked/res/values/public.xml'
+          if os.path.exists(public):
+              s = open(public, encoding='utf-8').read()
+              n = len(re.findall(r'<public[^>]*name="\$[^"]*"[^>]*/>', s))
+              s = re.sub(r'\s*<public[^>]*name="\$[^"]*"[^>]*/>', '', s)
+              open(public, 'w', encoding='utf-8').write(s)
+              print('public.xml: %d entradas com $ removidas' % n)
+          PY
+
+      - name: Reempacotar (aapt2)
         run: |
-          apktool b unpacked -o unsigned.apk
-          BUILD_TOOLS=$(ls -d /usr/local/lib/android/sdk/build-tools/* | tail -n 1)
-          $BUILD_TOOLS/zipalign -p -f 4 unsigned.apk aligned.apk
-          keytool -genkey -v -keystore test.keystore -alias androiddebugkey -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-          $BUILD_TOOLS/apksigner sign --ks test.keystore --ks-pass pass:android --key-pass pass:android --out TizenTubeCobalt-TCL-2GB.apk aligned.apk
+          set -euo pipefail
+          if PATH="${BT}:${PATH}" apktool b --use-aapt2 unpacked -o unsigned.apk >build.log 2>&1; then
+            cat build.log
+          elif grep -q "Unrecognized option" build.log; then
+            echo "apktool nao aceita --use-aapt2; usando o padrao"
+            PATH="${BT}:${PATH}" apktool b unpacked -o unsigned.apk
+          else
+            cat build.log
+            exit 1
+          fi
+
+      - name: Alinhar e assinar
+        run: |
+          set -euo pipefail
+          "${BT}/zipalign" -p -f 4 unsigned.apk aligned.apk
+          "${BT}/apksigner" sign \
+            --ks build/android/chromium-debug.keystore \
+            --ks-pass pass:chromium \
+            --ks-key-alias chromiumdebugkey \
+            --key-pass pass:chromium \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out TizenTubeCobalt-TCL-2GB.apk aligned.apk
+
+      - name: Verificar assinatura e alinhamento
+        run: |
+          set -euo pipefail
+          "${BT}/apksigner" verify --verbose TizenTubeCobalt-TCL-2GB.apk
+          "${BT}/zipalign" -c -p 4 TizenTubeCobalt-TCL-2GB.apk
 
       - name: Disponibilizar APK para Download
         uses: actions/upload-artifact@v4
