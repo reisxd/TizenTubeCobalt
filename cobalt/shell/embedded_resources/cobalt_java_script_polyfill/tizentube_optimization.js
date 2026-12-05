@@ -1765,6 +1765,7 @@
       ttDecorateThumbnails();
       ttTranslate();
       ttHidePremium();
+      ttHideUpdatePrompts();
       ttBindVideo();
     };
     const schedule = () => {
@@ -1777,9 +1778,170 @@
     schedule();
   };
 
+  // ---------------------------------------------------------------------------
+  // Update prompts: neutralise version checks on the wire and in the UI.
+  // ---------------------------------------------------------------------------
+  const TT_OWN_SCRIPT_RE =
+      /raw\.githubusercontent\.com\/enzoeduardo579-sys\/TizenTubeCobalt\//i;
+  const TT_UPDATE_RES = [
+    /api\.github\.com\/repos\/reisxd\//i,
+    /\/releases\/latest(?:[?#]|$|\/)/i,
+    /\/(?:version|update)\.json(?:[?#]|$)/i,
+    /check[-_]?update/i,
+    /update[-_]?check/i,
+  ];
+  const TT_UPDATE_TEXT = [
+    /update available/i,
+    /new version/i,
+    /atualizaç(?:ão|ao) disponível/i,
+    /nova versão/i,
+    /atualizar o youtube/i,
+    /update youtube/i,
+    /unsupported browser/i,
+    /navegador incompatível/i,
+    /download update/i,
+  ];
+  const TT_DISMISS_TEXT = [
+    /^agora não$/i,
+    /^not now$/i,
+    /^dismiss$/i,
+    /^ignorar$/i,
+    /^fechar$/i,
+    /^later$/i,
+    /^close$/i,
+  ];
+
+  const ttIsUpdateRequest = (input) => {
+    try {
+      const raw = typeof input === 'string' ? input :
+          input && typeof input.url === 'string' ? input.url : '';
+      if (!raw) return false;
+      if (TT_OWN_SCRIPT_RE.test(raw)) return false;
+      return TT_UPDATE_RES.some((re) => re.test(raw));
+    } catch (error) {
+      return false;
+    }
+  };
+
+  const installNoUpdateNetwork = () => {
+    if (window.__tt_no_update_installed) return;
+    window.__tt_no_update_installed = true;
+
+    const previousFetch = window.fetch;
+    window.fetch = function(input, init) {
+      if (ttIsUpdateRequest(input)) {
+        return Promise.resolve(new Response('{}', {
+          status: 200,
+          statusText: 'OK',
+          headers: {'Content-Type': 'application/json'},
+        }));
+      }
+      return previousFetch.apply(this, arguments);
+    };
+
+    const previousOpen = XMLHttpRequest.prototype.open;
+    const previousSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(method, url) {
+      this.__tt_update_blocked = ttIsUpdateRequest(url);
+      this.__tt_update_url = this.__tt_update_blocked ? String(url) : '';
+      if (this.__tt_update_blocked) return undefined;
+      return previousOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function() {
+      if (!this.__tt_update_blocked) {
+        return previousSend.apply(this, arguments);
+      }
+      const xhr = this;
+      setTimeout(() => {
+        try {
+          const body = xhr.responseType === 'json' ? {} : '{}';
+          const define = (name, value) => Object.defineProperty(xhr, name, {
+            configurable: true,
+            get: () => value,
+          });
+          define('readyState', 4);
+          define('status', 200);
+          define('statusText', 'OK');
+          define('responseURL', xhr.__tt_update_url || '');
+          define('responseText', '{}');
+          define('response', body);
+          xhr.dispatchEvent(new Event('readystatechange'));
+          xhr.dispatchEvent(new Event('load'));
+          xhr.dispatchEvent(new Event('loadend'));
+        } catch (error) {
+        }
+      }, 0);
+      return undefined;
+    };
+  };
+
+  const ttHideUpdatePrompts = () => {
+    try {
+      const candidates = document.querySelectorAll(
+          '[role="dialog"], tp-yt-paper-dialog, ytlr-dialog, [class*="dialog"], ' +
+          '[class*="modal"], [class*="toast"], [class*="banner"], [class*="promo"]');
+      for (const element of candidates) {
+        const text = (element.textContent || '').trim();
+        if (!text || !TT_UPDATE_TEXT.some((re) => re.test(text))) continue;
+        let childMatches = false;
+        for (const child of element.children) {
+          if (TT_UPDATE_TEXT.some((re) => re.test((child.textContent || '').trim()))) {
+            childMatches = true;
+            break;
+          }
+        }
+        if (childMatches) continue;
+        element.style.setProperty('display', 'none', 'important');
+        let dismissed = false;
+        for (const button of element.querySelectorAll('[role="button"], button')) {
+          const label = (button.textContent || '').trim();
+          if (!TT_DISMISS_TEXT.some((re) => re.test(label))) continue;
+          try {
+            button.click();
+            dismissed = true;
+          } catch (error) {
+          }
+          break;
+        }
+        if (!dismissed) {
+          const grid =
+              document.querySelector('ytlr-browse-renderer a, ytlr-shelf-renderer a');
+          if (grid && typeof grid.focus === 'function') {
+            try {
+              grid.focus();
+            } catch (error) {
+            }
+          }
+        }
+      }
+    } catch (error) {
+    }
+  };
+
+  const installUserAgentGuard = () => {
+    if (window.__tt_ua) return;
+    window.__tt_ua = true;
+    try {
+      const ua = navigator.userAgent || '';
+      const chrome = ua.match(/Chrome\/(\d+)/);
+      const cobalt = ua.match(/Cobalt\/(\d+)/);
+      const chromeMajor = chrome ? Number(chrome[1]) : 0;
+      const cobaltMajor = cobalt ? Number(cobalt[1]) : 0;
+      if (!chrome || chromeMajor >= 110 || cobaltMajor >= 22) return;
+      const modern = ua.replace(/Chrome\/\d+(?:\.\d+)*/, 'Chrome/120.0.0.0');
+      Object.defineProperty(navigator, 'userAgent', {
+        configurable: true,
+        get: () => modern,
+      });
+    } catch (error) {
+    }
+  };
+
   const installTvExtras = () => {
     if (window.__tt_extras) return;
     window.__tt_extras = true;
+    ttSafe(installNoUpdateNetwork);
+    ttSafe(installUserAgentGuard);
     ttSafe(installOledTheme);
     ttSafe(installSmoothTransitions);
     ttSafe(installWatchProgress);
