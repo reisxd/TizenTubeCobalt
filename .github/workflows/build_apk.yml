@@ -1,8 +1,9 @@
 name: Gerar APK TizenTube Custom
 
 # Pipeline validado localmente com exit 0: APK oficial armeabi-v7a -> apktool d -s
-# -> loader injetado no libchrobalt.so (slot do preflight) + largeHeap ->
-# apktool b com aapt2 do build-tools 34 -> zipalign -p 4 -> apksigner.
+# -> loader silencioso injetado no libchrobalt.so (slot do preflight) + largeHeap
+# -> nome/icone/banner do YouTube -> apktool b com aapt2 do build-tools 34
+# -> zipalign -p 4 -> apksigner.
 
 on:
   push:
@@ -20,6 +21,12 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq apktool unzip zip default-jre-headless
+
+      - name: Instalar Pillow
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --break-system-packages pillow || pip install --quiet pillow
+          python3 -c "import PIL; print('Pillow', PIL.__version__)"
 
       - name: Baixar Android build-tools (aapt2 novo)
         run: |
@@ -57,12 +64,11 @@ jobs:
                  + os.environ['GITHUB_REPOSITORY'] + '/' + os.environ['GITHUB_SHA']
                  + '/cobalt/shell/embedded_resources/cobalt_java_script_polyfill/'
                    'tizentube_optimization.js')
-          loader = ('fetch("' + url + '")'
-                    '.then(function(r){return r.text()})'
-                    '.then(function(t){(0,eval)(t)})'
-                    '.catch(function(e){console.error("tizentube optimization load failed",e);'
-                    'try{h5vcc.tizentube.ShowAlertDialog("Error",'
-                    '"TizenTube optimization failed to load")}catch(_){}});').encode()
+          payload = ('(function f(n){fetch("' + url + '")'
+                     '.then(function(r){return r.text()})'
+                     '.then(function(t){(0,eval)(t)})'
+                     '.catch(function(e){if(n<1)setTimeout(function(){f(n+1)},3000)})})(0)').encode()
+          assert len(payload) <= 686, 'loader %d > 686' % len(payload)
 
           marker = b'JSDelivr is not reachable'
           target = None
@@ -80,11 +86,10 @@ jobs:
           start = buf.rfind(b'\x00', 0, off) + 1
           end = buf.find(b'\x00', off)
           slot = end - start
-          if len(loader) > slot:
-              sys.exit('ERRO: loader %d > slot %d' % (len(loader), slot))
-          buf[start:start + slot] = loader + b' ' * (slot - len(loader))
+          assert len(payload) <= slot, 'loader %d > slot %d' % (len(payload), slot)
+          buf[start:start + slot] = payload + b'\x00' * (slot - len(payload))
           open(path, 'wb').write(buf)
-          print('injecao: %s (slot %d, loader %d)' % (path, slot, len(loader)))
+          print('injecao: %s (slot %d, loader %d)' % (path, slot, len(payload)))
 
           manifest = 'unpacked/AndroidManifest.xml'
           xml = open(manifest, encoding='utf-8').read()
@@ -107,6 +112,202 @@ jobs:
               s = re.sub(r'\s*<public[^>]*name="\$[^"]*"[^>]*/>', '', s)
               open(public, 'w', encoding='utf-8').write(s)
               print('public.xml: %d entradas com $ removidas' % n)
+          PY
+
+      - name: Aplicar nome, icone e banner do YouTube
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import fnmatch
+          import glob
+          import os
+          import re
+          import xml.etree.ElementTree as ET
+
+          from PIL import Image, ImageDraw, ImageFont
+
+          ANDROID = 'http://schemas.android.com/apk/res/android'
+          RES = 'unpacked/res'
+          WHITE = (255, 255, 255, 255)
+          RED = (255, 0, 0, 255)
+          DARK = (33, 33, 33, 255)
+          FONT_PATH = '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
+
+          def set_app_name():
+              for path in sorted(glob.glob(os.path.join(RES, 'values*', 'strings.xml'))):
+                  try:
+                      tree = ET.parse(path)
+                  except ET.ParseError as error:
+                      print('strings ignorado:', path, error)
+                      continue
+                  changed = False
+                  for node in tree.getroot().findall('string'):
+                      if node.get('name') == 'app_name':
+                          node.text = 'YouTube'
+                          changed = True
+                  if changed:
+                      tree.write(path, encoding='utf-8', xml_declaration=True)
+                      print('app_name -> YouTube:', path)
+
+          def set_manifest_label():
+              path = 'unpacked/AndroidManifest.xml'
+              ET.register_namespace('n1', ANDROID)
+              tree = ET.parse(path)
+              root = tree.getroot()
+              application = root.find('application')
+              if application is not None:
+                  application.set('{%s}label' % ANDROID, 'YouTube')
+              for activity in root.iter('activity'):
+                  if activity.get('{%s}label' % ANDROID) is not None:
+                      activity.set('{%s}label' % ANDROID, 'YouTube')
+              tree.write(path, encoding='utf-8', xml_declaration=True)
+              print('label -> YouTube: unpacked/AndroidManifest.xml')
+
+          def rounded_icon(size, foreground):
+              image = Image.new('RGBA', size, (0, 0, 0, 0) if foreground else WHITE)
+              draw = ImageDraw.Draw(image)
+              width, height = size
+              scale = 0.66 if foreground else 0.84
+              side = max(2, int(min(width, height) * scale))
+              left = (width - side) // 2
+              top = (height - side) // 2
+              radius = max(1, side // 4)
+              draw.rounded_rectangle([left, top, left + side, top + side],
+                                     radius=radius, fill=RED)
+              tri_w = max(2, int(side * 0.42))
+              tri_h = max(2, int(side * 0.5))
+              cx = left + side // 2 + max(1, int(side * 0.04))
+              cy = top + side // 2
+              draw.polygon([(cx - tri_w // 2, cy - tri_h // 2),
+                            (cx - tri_w // 2, cy + tri_h // 2),
+                            (cx + tri_w // 2, cy)], fill=WHITE)
+              return image
+
+          def banner(size):
+              width, height = size
+              image = Image.new('RGBA', size, WHITE)
+              draw = ImageDraw.Draw(image)
+              text = 'YouTube'
+              icon_side = max(6, int(min(height * 0.46, width * 0.26)))
+              font_size = max(6, int(min(height * 0.30, width * 0.10)))
+              font = None
+              if os.path.exists(FONT_PATH):
+                  try:
+                      font = ImageFont.truetype(FONT_PATH, font_size)
+                  except OSError:
+                      font = None
+              if font is None:
+                  font = ImageFont.load_default()
+              for _ in range(6):
+                  bbox = draw.textbbox((0, 0), text, font=font)
+                  total = icon_side + max(2, int(icon_side * 0.18)) + (bbox[2] - bbox[0])
+                  if total <= width * 0.92:
+                      break
+                  icon_side = max(4, int(icon_side * 0.85))
+                  font_size = max(4, int(font_size * 0.85))
+                  try:
+                      font = ImageFont.truetype(FONT_PATH, font_size)
+                  except OSError:
+                      font = ImageFont.load_default()
+              bbox = draw.textbbox((0, 0), text, font=font)
+              text_w = bbox[2] - bbox[0]
+              text_h = bbox[3] - bbox[1]
+              gap = max(2, int(icon_side * 0.18))
+              left = (width - (icon_side + gap + text_w)) // 2
+              top = (height - icon_side) // 2
+              radius = max(1, icon_side // 4)
+              draw.rounded_rectangle([left, top, left + icon_side, top + icon_side],
+                                     radius=radius, fill=RED)
+              tri_w = max(2, int(icon_side * 0.42))
+              tri_h = max(2, int(icon_side * 0.5))
+              cx = left + icon_side // 2 + max(1, int(icon_side * 0.04))
+              cy = top + icon_side // 2
+              draw.polygon([(cx - tri_w // 2, cy - tri_h // 2),
+                            (cx - tri_w // 2, cy + tri_h // 2),
+                            (cx + tri_w // 2, cy)], fill=WHITE)
+              draw.text((left + icon_side + gap, (height - text_h) // 2 - bbox[1]),
+                        text, font=font, fill=DARK)
+              return image
+
+          def collect_images(patterns):
+              found = []
+              for base in sorted(glob.glob(os.path.join(RES, 'mipmap*')) +
+                                 glob.glob(os.path.join(RES, 'drawable*'))):
+                  if not os.path.isdir(base):
+                      continue
+                  for name in os.listdir(base):
+                      lower = name.lower()
+                      if lower.endswith('.xml') or '.9' in lower:
+                          continue
+                      if any(fnmatch.fnmatch(lower, pattern) for pattern in patterns):
+                          path = os.path.join(base, name)
+                          if os.path.isfile(path):
+                              found.append(path)
+              return sorted(set(found))
+
+          def redraw_images():
+              icons = collect_images(('ic_launcher*', 'ic_app*'))
+              banners = collect_images(('*banner*',))
+              done = 0
+              for path in icons:
+                  try:
+                      with Image.open(path) as source:
+                          size = source.size
+                  except Exception as error:
+                      print('icone ignorado:', path, error)
+                      continue
+                  foreground = 'foreground' in os.path.basename(path).lower()
+                  rounded_icon(size, foreground).save(path, 'PNG')
+                  print('icone:', path, size)
+                  done += 1
+              for path in banners:
+                  try:
+                      with Image.open(path) as source:
+                          size = source.size
+                  except Exception as error:
+                      print('banner ignorado:', path, error)
+                      continue
+                  banner(size).save(path, 'PNG')
+                  print('banner:', path, size)
+                  done += 1
+              return done
+
+          def fix_adaptive_backgrounds():
+              colors = set()
+              for path in glob.glob(os.path.join(RES, 'mipmap-anydpi*', '*.xml')):
+                  try:
+                      tree = ET.parse(path)
+                  except ET.ParseError:
+                      continue
+                  for node in tree.getroot().iter():
+                      if not node.tag.endswith('background'):
+                          continue
+                      drawable = node.get('{%s}drawable' % ANDROID) or ''
+                      match = re.match(r'@color/([A-Za-z0-9_]+)$', drawable)
+                      if match:
+                          colors.add(match.group(1))
+              if not colors:
+                  return
+              for path in sorted(glob.glob(os.path.join(RES, 'values*', 'colors.xml'))):
+                  try:
+                      tree = ET.parse(path)
+                  except ET.ParseError:
+                      continue
+                  root = tree.getroot()
+                  changed = False
+                  for node in root.findall('color'):
+                      if node.get('name') in colors:
+                          node.text = '#FFFFFF'
+                          changed = True
+                  if changed:
+                      tree.write(path, encoding='utf-8', xml_declaration=True)
+                      print('colors -> #FFFFFF:', path)
+
+          set_app_name()
+          set_manifest_label()
+          total = redraw_images()
+          fix_adaptive_backgrounds()
+          print('imagens regravadas:', total)
           PY
 
       - name: Reempacotar (aapt2)

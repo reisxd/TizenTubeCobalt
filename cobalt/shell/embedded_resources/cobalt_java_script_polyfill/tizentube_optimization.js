@@ -1442,4 +1442,350 @@
     }
     return originalSetInterval.call(this, handler, effectiveDelay, ...args);
   };
+
+  // ---------------------------------------------------------------------------
+  // TizenTube TV extras: OLED theme, resume bars, PT-BR labels, best quality,
+  // Premium removal and lighter motion. Each extra is idempotent (window.__tt_*)
+  // and isolated in try/catch so a failure can never break the page.
+  // ---------------------------------------------------------------------------
+  const TT_PROGRESS_KEY = 'tt_watch_progress';
+  const TT_QUALITY_ORDER = [
+    'highres', 'hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small',
+  ];
+  const TT_PREMIUM_PATTERNS = [
+    /youtube premium/i,
+    /assinar o youtube premium/i,
+    /seja premium/i,
+    /get youtube premium/i,
+  ];
+  const TT_PT_BR = {
+    'TizenTube Settings': 'Configurações do TizenTube',
+    'TizenTube settings': 'Configurações do TizenTube',
+    'SponsorBlock': 'SponsorBlock (Pular Patrocínios)',
+    'AdBlock': 'Bloqueador de Anúncios',
+    'Adblock': 'Bloqueador de Anúncios',
+    'Enable': 'Ativar',
+    'Enabled': 'Ativado',
+    'Disable': 'Desativar',
+    'Disabled': 'Desativado',
+    'Video Quality': 'Qualidade de Vídeo',
+    'Video quality': 'Qualidade de Vídeo',
+    'Auto': 'Automático',
+    'Automatic': 'Automático',
+    'Subtitles': 'Legendas',
+    'Subtitles/CC': 'Legendas/CC',
+    'Speed': 'Velocidade',
+    'Playback speed': 'Velocidade de reprodução',
+    'About': 'Sobre',
+    'Save': 'Salvar',
+    'Close': 'Fechar',
+    'Cancel': 'Cancelar',
+    'Restart': 'Reiniciar',
+    'General': 'Geral',
+    'Player': 'Reprodutor',
+    'UI': 'Interface',
+    'Appearance': 'Aparência',
+    'Theme': 'Tema',
+    'Dark': 'Escuro',
+    'Light': 'Claro',
+    'On': 'Ligado',
+    'Off': 'Desligado',
+    'Reset': 'Redefinir',
+    'Reset settings': 'Redefinir configurações',
+    'Version': 'Versão',
+    'Language': 'Idioma',
+    'DeArrow': 'DeArrow (Títulos e Miniaturas)',
+    'Return YouTube Dislike': 'Retornar Deslikes do YouTube',
+    'Block ads': 'Bloquear anúncios',
+    'Skip sponsors': 'Pular patrocinadores',
+    'Autoplay': 'Reprodução automática',
+    'Auto play': 'Reprodução automática',
+    'Play next': 'Reproduzir próximo',
+    'History': 'Histórico',
+    'Search': 'Pesquisar',
+    'Home': 'Início',
+    'Settings': 'Configurações',
+    'Skip sponsor segments automatically.':
+        'Pula trechos de patrocínio automaticamente.',
+    'Blocks ads shown by YouTube.': 'Bloqueia anúncios exibidos pelo YouTube.',
+    'Choose the default video quality.': 'Escolha a qualidade de vídeo padrão.',
+  };
+
+  const ttSafe = (fn) => {
+    try {
+      fn();
+    } catch (error) {
+    }
+  };
+
+  const ttVideoId = () => {
+    try {
+      const match = location.href.match(/[?&#]v=([A-Za-z0-9_-]{6,})/);
+      return match ? match[1] : '';
+    } catch (error) {
+      return '';
+    }
+  };
+
+  const ttReadProgress = () => {
+    try {
+      const raw = localStorage.getItem(TT_PROGRESS_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (error) {
+      return {};
+    }
+  };
+
+  const ttWriteProgress = (map) => {
+    try {
+      const entries = Object.entries(map)
+          .filter((entry) => entry[1] && entry[1].t)
+          .sort((a, b) => b[1].t - a[1].t)
+          .slice(0, 200);
+      localStorage.setItem(
+          TT_PROGRESS_KEY, JSON.stringify(Object.fromEntries(entries)));
+    } catch (error) {
+    }
+  };
+
+  const installOledTheme = () => {
+    if (window.__tt_oled_theme) return;
+    window.__tt_oled_theme = true;
+    const style = document.createElement('style');
+    style.id = 'tt-oled-theme';
+    style.textContent = `
+      html, body, ytlr-app, ytlr-browse-renderer, ytlr-guide-response,
+      ytlr-guide, ytlr-search-page, ytlr-settings-page, ytlr-settings-container,
+      ytlr-shelf-renderer, ytlr-section-list-renderer, ytlr-tv-surfaces,
+      ytlr-page-container, ytlr-content-rows, [role="navigation"], [role="main"],
+      [class*="skeleton"], [class*="shimmer"], [class*="section-background"] {
+        background-color: #000000 !important;
+      }
+      ytlr-watch-page, ytlr-watch-page #player-container,
+      ytlr-watch-page .player-container, ytlr-player, #movie_player,
+      .html5-video-player, .html5-video-container {
+        background: transparent !important;
+      }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+  };
+
+  const installSmoothTransitions = () => {
+    if (window.__tt_motion) return;
+    window.__tt_motion = true;
+    const style = document.createElement('style');
+    style.id = 'tt-motion';
+    style.textContent = `
+      ytlr-tv-surfaces, ytlr-shelf-renderer, ytlr-grid-renderer,
+      ytlr-video-with-context-renderer, ytlr-button, ytlr-icon-button,
+      [role="button"], [tabindex]:not([tabindex="-1"]) {
+        transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1),
+                    opacity 140ms cubic-bezier(0.22, 1, 0.36, 1),
+                    background-color 140ms linear !important;
+      }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+  };
+
+  const ttBindVideo = () => {
+    try {
+      const video = document.querySelector('video');
+      if (!video || video.__tt_progress_bound) return;
+      video.__tt_progress_bound = true;
+      let last = 0;
+      const save = (force) => {
+        try {
+          const id = ttVideoId();
+          if (!id || !video.duration || !isFinite(video.duration)) return;
+          const now = Date.now();
+          if (!force && now - last < 5000) return;
+          last = now;
+          const percent =
+              Math.min(100, Math.max(0, (video.currentTime / video.duration) * 100));
+          if (percent < 1) return;
+          const map = ttReadProgress();
+          map[id] = {p: Math.round(percent * 10) / 10, t: now};
+          ttWriteProgress(map);
+        } catch (error) {
+        }
+      };
+      video.addEventListener('timeupdate', () => save(false));
+      video.addEventListener('pause', () => save(true));
+      video.addEventListener('ended', () => save(true));
+    } catch (error) {
+    }
+  };
+
+  const installWatchProgress = () => {
+    if (window.__tt_progress) return;
+    window.__tt_progress = true;
+    ttBindVideo();
+  };
+
+  const ttDecorateThumbnails = () => {
+    try {
+      const cards = document.querySelectorAll('a[href*="v="], [data-video-id]');
+      if (!cards.length) return;
+      const progress = ttReadProgress();
+      for (const card of cards) {
+        let id = card.getAttribute('data-video-id') || '';
+        if (!id) {
+          try {
+            const url = new URL(card.getAttribute('href') || '', location.href);
+            id = url.searchParams.get('v') || '';
+            if (!id) {
+              const hash = url.hash.match(/[?&]v=([A-Za-z0-9_-]{6,})/);
+              id = hash ? hash[1] : '';
+            }
+          } catch (error) {
+            id = '';
+          }
+        }
+        const entry = id ? progress[id] : null;
+        const percent = entry && entry.p >= 2 ? Math.min(100, entry.p) : 0;
+        const existing = card.querySelector(':scope > .tt-progress-bar');
+        if (!percent) {
+          if (existing) existing.remove();
+          continue;
+        }
+        let bar = existing;
+        if (!bar) {
+          try {
+            if (getComputedStyle(card).position === 'static') {
+              card.style.position = 'relative';
+            }
+          } catch (error) {
+          }
+          bar = document.createElement('div');
+          bar.className = 'tt-progress-bar';
+          bar.style.position = 'absolute';
+          bar.style.bottom = '0';
+          bar.style.left = '0';
+          bar.style.height = '3px';
+          bar.style.background = '#FF0000';
+          bar.style.zIndex = '20';
+          bar.style.pointerEvents = 'none';
+          card.appendChild(bar);
+        }
+        bar.style.width = percent + '%';
+      }
+    } catch (error) {
+    }
+  };
+
+  const installQualityBoost = () => {
+    if (window.__tt_quality) return;
+    window.__tt_quality = true;
+    const applied = new Set();
+    const apply = (attempt) => {
+      try {
+        const id = ttVideoId();
+        if (!id || applied.has(id)) return;
+        const player = document.getElementById('movie_player') ||
+            document.querySelector('.html5-video-player');
+        const levels = player && typeof player.getAvailableQualityLevels === 'function' ?
+            player.getAvailableQualityLevels() : null;
+        if (!levels || !levels.length) {
+          if (attempt < 3) setTimeout(() => apply(attempt + 1), 500);
+          return;
+        }
+        const best = TT_QUALITY_ORDER.find((level) => levels.indexOf(level) !== -1) ||
+            levels[0];
+        if (typeof player.setPlaybackQualityRange === 'function') {
+          player.setPlaybackQualityRange(best, best);
+        }
+        if (typeof player.setPlaybackQuality === 'function') {
+          player.setPlaybackQuality(best);
+        }
+        applied.add(id);
+        if (applied.size > 100) applied.clear();
+      } catch (error) {
+      }
+    };
+    setInterval(() => {
+      if (ttVideoId()) apply(0);
+    }, 1000);
+  };
+
+  const ttSettingsRoots = () => document.querySelectorAll(
+      'ytlr-settings-page, ytlr-settings-container, ytlr-settings-renderer, ' +
+      '[role="dialog"]');
+
+  const ttTranslate = () => {
+    try {
+      const roots = ttSettingsRoots();
+      if (!roots.length) return;
+      for (const root of roots) {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let node = walker.nextNode();
+        while (node) {
+          const text = (node.nodeValue || '').trim();
+          const translated = TT_PT_BR[text];
+          if (translated) {
+            node.nodeValue = node.nodeValue.replace(text, translated);
+          }
+          node = walker.nextNode();
+        }
+      }
+    } catch (error) {
+    }
+  };
+
+  const ttHidePremium = () => {
+    try {
+      const roots = ttSettingsRoots();
+      if (!roots.length) return;
+      for (const root of roots) {
+        for (const element of root.querySelectorAll('*')) {
+          const text = (element.textContent || '').trim();
+          if (!text || !TT_PREMIUM_PATTERNS.some((re) => re.test(text))) continue;
+          let childMatches = false;
+          for (const child of element.children) {
+            if (TT_PREMIUM_PATTERNS.some((re) => re.test((child.textContent || '').trim()))) {
+              childMatches = true;
+              break;
+            }
+          }
+          if (!childMatches) {
+            element.style.setProperty('display', 'none', 'important');
+          }
+        }
+      }
+    } catch (error) {
+    }
+  };
+
+  const installSettingsExtras = () => {
+    if (window.__tt_settings) return;
+    window.__tt_settings = true;
+    let timer = 0;
+    const run = () => {
+      timer = 0;
+      ttDecorateThumbnails();
+      ttTranslate();
+      ttHidePremium();
+      ttBindVideo();
+    };
+    const schedule = () => {
+      if (timer) return;
+      timer = setTimeout(run, 250);
+    };
+    const observer = new MutationObserver(schedule);
+    observer.observe(document.documentElement, {childList: true, subtree: true});
+    window.__tt_observer = observer;
+    schedule();
+  };
+
+  const installTvExtras = () => {
+    if (window.__tt_extras) return;
+    window.__tt_extras = true;
+    ttSafe(installOledTheme);
+    ttSafe(installSmoothTransitions);
+    ttSafe(installWatchProgress);
+    ttSafe(installQualityBoost);
+    ttSafe(installSettingsExtras);
+  };
+
+  installTvExtras();
 })();
