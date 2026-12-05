@@ -15,15 +15,14 @@ jobs:
       - name: Instalar Apktool
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq apktool jq
+          sudo apt-get install -y -qq apktool
 
       - name: Baixar APK Oficial do TizenTube Cobalt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          REPO="reisxd/TizenTubeCobalt"
-          API="https://github.com"
-          APK_URL=$(curl -s "$API" | jq -r '.assets[] | select(.name | endswith(".apk")) | .browser_download_url' | head -n 1)
-          echo "Baixando: $APK_URL"
-          curl -L -s "$APK_URL" -o oficial.apk
+          gh release download -R reisxd/TizenTubeCobalt --pattern "*.apk" -O oficial.apk
+          ls -lh oficial.apk
 
       - name: Desempacotar e Injetar minhas Otimizacoes
         run: |
