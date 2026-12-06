@@ -228,35 +228,45 @@ jobs:
               _paint_badge(draw, left, top, badge_w, badge_h)
               return image.resize((width, height), Image.Resampling.LANCZOS)
 
+          def _text_layer(text, font_size):
+              font = _font(font_size)
+              probe = Image.new('RGBA', (1, 1), (0, 0, 0, 0))
+              bbox = ImageDraw.Draw(probe).textbbox((0, 0), text, font=font)
+              text_w = max(1, bbox[2] - bbox[0])
+              text_h = max(1, bbox[3] - bbox[1])
+              layer = Image.new('RGBA', (text_w, text_h), (0, 0, 0, 0))
+              ImageDraw.Draw(layer).text(
+                  (-bbox[0], -bbox[1]), text, font=font, fill=DARK)
+              return layer
+
           def banner(size):
               width, height = size
               hi_w, hi_h = max(1, width * SS), max(1, height * SS)
               image = Image.new('RGBA', (hi_w, hi_h), WHITE)
               draw = ImageDraw.Draw(image)
-              badge_h = int(round(hi_h * 0.34))
+              # The official Android TV card uses a logo group that spans
+              # ~74% of the banner width with a red badge ~38% of its height.
+              target_total_w = max(1, int(round(hi_w * 0.74)))
+              badge_h = int(round(hi_h * 0.38))
               badge_w = int(round(badge_h * 1.42))
               gap = int(round(hi_w * 0.035))
+              target_text_w = max(1, target_total_w - badge_w - gap)
               text = 'YouTube'
-              max_text_w = max(1, int(round(hi_w * 0.92)) - badge_w - gap)
               font_size = max(1, int(round(badge_h / 0.72)))
-              layer = None
-              for _ in range(16):
-                  font = _font(font_size)
-                  bbox = draw.textbbox((0, 0), text, font=font)
-                  text_w = max(1, bbox[2] - bbox[0])
-                  text_h = max(1, bbox[3] - bbox[1])
-                  pad = max(2, int(round(font_size * 0.08)))
-                  layer = Image.new('RGBA',
-                                    (text_w + pad * 2, text_h + pad * 2),
-                                    (0, 0, 0, 0))
-                  ImageDraw.Draw(layer).text(
-                      (pad - bbox[0], pad - bbox[1]), text, font=font, fill=DARK)
+              layer = _text_layer(text, font_size)
+              # Solve for the font size that makes the 0.86x-compressed
+              # wordmark fill the remaining width exactly (within 1px at 4x).
+              for _ in range(48):
                   compressed_w = max(1, int(round(layer.width * 0.86)))
-                  if compressed_w <= max_text_w or font_size <= 8:
+                  if abs(compressed_w - target_text_w) <= 1:
                       break
-                  font_size = max(8, int(round(font_size * 0.9)))
-              # YouTube Sans / Trade Gothic Bold is condensed; emulate it by
-              # compressing the bold fallback horizontally to 0.86x.
+                  ratio = target_text_w / float(max(1, compressed_w))
+                  new_size = max(1, int(round(font_size * ratio)))
+                  if new_size == font_size:
+                      new_size = font_size + (
+                          1 if compressed_w < target_text_w else -1)
+                  font_size = min(max(1, new_size), max(1, badge_h * 2))
+                  layer = _text_layer(text, font_size)
               compressed_w = max(1, int(round(layer.width * 0.86)))
               layer = layer.resize((compressed_w, layer.height),
                                    Image.Resampling.LANCZOS)
@@ -267,7 +277,8 @@ jobs:
               _paint_badge(draw, left, top + (group_h - badge_h) // 2,
                            badge_w, badge_h)
               image.alpha_composite(
-                  layer, (left + badge_w + gap, top + (group_h - layer.height) // 2))
+                  layer, (left + badge_w + gap,
+                          top + (group_h - layer.height) // 2))
               return image.resize((width, height), Image.Resampling.LANCZOS)
 
           def collect_images(patterns):

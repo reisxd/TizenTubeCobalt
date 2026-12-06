@@ -1586,9 +1586,49 @@
     return result;
   };
 
-  const ttTranslateTree = (root) => {
+  const ttObservedIframes = new WeakSet();
+  const ttTranslateIframe = (iframe) => {
+    try {
+      const doc = iframe.contentDocument ||
+          (iframe.contentWindow && iframe.contentWindow.document);
+      if (!doc || !doc.body) return;
+      if (!doc.__tt_observer_attached) {
+        doc.__tt_observer_attached = true;
+        try {
+          const view = doc.defaultView || window;
+          const ObserverCtor = view.MutationObserver || MutationObserver;
+          const observer = new ObserverCtor(() => {
+            translateAllSettings(doc.body);
+          });
+          observer.observe(doc.body, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+          });
+        } catch (error) {
+        }
+      }
+      translateAllSettings(doc.body);
+    } catch (error) {
+    }
+  };
+
+  const ttBindIframe = (iframe) => {
+    if (!iframe || ttObservedIframes.has(iframe)) return;
+    ttObservedIframes.add(iframe);
+    ttTranslateIframe(iframe);
+    try {
+      iframe.addEventListener('load', () => ttTranslateIframe(iframe));
+    } catch (error) {
+    }
+  };
+
+  const translateAllSettings = (root) => {
     if (!root) return;
     try {
+      if (root.nodeType === 1 && root.tagName === 'IFRAME') {
+        ttBindIframe(root);
+      }
       if (root.nodeType === 3) {
         const translated = ttTranslateString(root.nodeValue);
         if (translated !== root.nodeValue) root.nodeValue = translated;
@@ -1598,9 +1638,11 @@
         return;
       }
       if (root.nodeType === 1 && root.shadowRoot) {
-        ttTranslateTree(root.shadowRoot);
+        translateAllSettings(root.shadowRoot);
       }
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+      const ownerDocument = root.ownerDocument || document;
+      const walker =
+          ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
       let node = walker.nextNode();
       while (node) {
         const translated = ttTranslateString(node.nodeValue);
@@ -1615,7 +1657,8 @@
           const translated = ttTranslateString(current);
           if (translated !== current) element.setAttribute(attribute, translated);
         }
-        if (element.shadowRoot) ttTranslateTree(element.shadowRoot);
+        if (element.shadowRoot) translateAllSettings(element.shadowRoot);
+        if (element.tagName === 'IFRAME') ttBindIframe(element);
       }
     } catch (error) {
     }
@@ -1641,10 +1684,10 @@
   const ttObserveShadowRoot = (shadowRoot) => {
     if (!shadowRoot || ttObservedShadowRoots.has(shadowRoot)) return;
     ttObservedShadowRoots.add(shadowRoot);
-    ttTranslateTree(shadowRoot);
+    translateAllSettings(shadowRoot);
     try {
       const observer = new MutationObserver(() => {
-        ttTranslateTree(shadowRoot);
+        translateAllSettings(shadowRoot);
       });
       observer.observe(shadowRoot, {
         childList: true,
@@ -2057,19 +2100,20 @@
   const ttSettingsRoots = () => document.querySelectorAll(
       'ytlr-settings-page, ytlr-settings-container, ytlr-settings-renderer, ' +
       'ytlr-settings, tp-yt-paper-dialog, [role="dialog"], ' +
-      '[data-tizentube-settings], .tizentube-settings');
+      '[data-tizentube-settings], .tizentube-settings, ' +
+      '[data-tizentube], .tizentube, [id*="tizentube" i], ' +
+      '[class*="tizentube" i]');
 
   const ttTranslate = () => {
     try {
+      let found = false;
       for (const root of ttSettingsRoots()) {
-        ttTranslateTree(root);
+        translateAllSettings(root);
         ttScanShadowRoots(root);
+        found = true;
       }
-      for (const root of document.querySelectorAll(
-          '[data-tizentube], .tizentube, [id*="tizentube" i], ' +
-          '[class*="tizentube" i]')) {
-        ttTranslateTree(root);
-      }
+      if (!found && !document.querySelector('iframe')) return;
+      if (document.body) translateAllSettings(document.body);
     } catch (error) {
     }
   };
@@ -2191,7 +2235,7 @@
       for (const mutation of mutations) {
         for (const node of mutation.addedNodes) {
           if (!(node instanceof Element)) continue;
-          ttTranslateTree(node);
+          translateAllSettings(node);
           ttScanShadowRoots(node);
         }
       }
