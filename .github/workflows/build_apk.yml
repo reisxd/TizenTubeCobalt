@@ -20,7 +20,7 @@ jobs:
       - name: Instalar Apktool e Java
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq apktool unzip zip default-jre-headless
+          sudo apt-get install -y -qq apktool unzip zip default-jre-headless fonts-liberation
 
       - name: Instalar Pillow
         run: |
@@ -131,7 +131,13 @@ jobs:
           WHITE = (255, 255, 255, 255)
           RED = (255, 0, 0, 255)
           DARK = (33, 33, 33, 255)
-          FONT_PATH = '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
+          BORDER = (229, 229, 229, 255)
+          SS = 4
+          FONT_CANDIDATES = [
+              '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
+              '/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf',
+              '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+          ]
 
           def set_app_name():
               for path in sorted(glob.glob(os.path.join(RES, 'values*', 'strings.xml'))):
@@ -163,71 +169,106 @@ jobs:
               tree.write(path, encoding='utf-8', xml_declaration=True)
               print('label -> YouTube: unpacked/AndroidManifest.xml')
 
-          def rounded_icon(size, foreground):
-              image = Image.new('RGBA', size, (0, 0, 0, 0) if foreground else WHITE)
-              draw = ImageDraw.Draw(image)
-              width, height = size
-              scale = 0.66 if foreground else 0.84
-              side = max(2, int(min(width, height) * scale))
-              left = (width - side) // 2
-              top = (height - side) // 2
-              radius = max(1, side // 4)
-              draw.rounded_rectangle([left, top, left + side, top + side],
+          def _paint_badge(draw, left, top, width, height):
+              """Official red squircle badge + white play triangle.
+
+              Rendered on a 4x canvas. The body is a rounded rectangle with
+              radius 0.22*height; a shallow ellipse adds the slight top/bottom
+              arch of the official squircle. The triangle uses the official
+              proportions (height 0.42*height, width 0.36*height).
+              """
+              radius = max(1, int(round(0.22 * height)))
+              right = left + width - 1
+              bottom = top + height - 1
+              draw.rounded_rectangle([left, top, right, bottom],
                                      radius=radius, fill=RED)
-              tri_w = max(2, int(side * 0.42))
-              tri_h = max(2, int(side * 0.5))
-              cx = left + side // 2 + max(1, int(side * 0.04))
-              cy = top + side // 2
-              draw.polygon([(cx - tri_w // 2, cy - tri_h // 2),
-                            (cx - tri_w // 2, cy + tri_h // 2),
-                            (cx + tri_w // 2, cy)], fill=WHITE)
-              return image
+              arch = height * 0.012
+              draw.ellipse([left, top - arch, right, bottom + arch], fill=RED)
+              tri_h = height * 0.42
+              tri_w = height * 0.36
+              cx = left + width / 2.0 + tri_w * 0.08
+              cy = top + height / 2.0
+              draw.polygon([(cx - tri_w / 2.0, cy - tri_h / 2.0),
+                            (cx - tri_w / 2.0, cy + tri_h / 2.0),
+                            (cx + tri_w / 2.0, cy)], fill=WHITE)
+
+          def draw_youtube_play_badge(size):
+              """Return the official YouTube play badge as an RGBA image."""
+              width, height = size
+              hi_w, hi_h = max(1, width * SS), max(1, height * SS)
+              image = Image.new('RGBA', (hi_w, hi_h), (0, 0, 0, 0))
+              draw = ImageDraw.Draw(image)
+              _paint_badge(draw, 0, 0, hi_w, hi_h)
+              return image.resize((width, height), Image.Resampling.LANCZOS)
+
+          def _font(size):
+              for path in FONT_CANDIDATES:
+                  if os.path.exists(path):
+                      try:
+                          return ImageFont.truetype(path, size)
+                      except OSError:
+                          continue
+              return ImageFont.load_default()
+
+          def rounded_icon(size, foreground=False, round_icon=False):
+              width, height = size
+              hi_w, hi_h = max(1, width * SS), max(1, height * SS)
+              image = Image.new('RGBA', (hi_w, hi_h), (0, 0, 0, 0))
+              draw = ImageDraw.Draw(image)
+              if not foreground:
+                  if round_icon:
+                      draw.ellipse([0, 0, hi_w - 1, hi_h - 1], fill=WHITE,
+                                   outline=BORDER, width=max(1, SS))
+                  else:
+                      draw.rectangle([0, 0, hi_w - 1, hi_h - 1], fill=WHITE)
+              badge_w = int(round(hi_w * 0.62))
+              badge_h = int(round(badge_w / 1.42))
+              left = (hi_w - badge_w) / 2.0
+              top = (hi_h - badge_h) / 2.0
+              _paint_badge(draw, left, top, badge_w, badge_h)
+              return image.resize((width, height), Image.Resampling.LANCZOS)
 
           def banner(size):
               width, height = size
-              image = Image.new('RGBA', size, WHITE)
+              hi_w, hi_h = max(1, width * SS), max(1, height * SS)
+              image = Image.new('RGBA', (hi_w, hi_h), WHITE)
               draw = ImageDraw.Draw(image)
+              badge_h = int(round(hi_h * 0.34))
+              badge_w = int(round(badge_h * 1.42))
+              gap = int(round(hi_w * 0.035))
               text = 'YouTube'
-              icon_side = max(6, int(min(height * 0.46, width * 0.26)))
-              font_size = max(6, int(min(height * 0.30, width * 0.10)))
-              font = None
-              if os.path.exists(FONT_PATH):
-                  try:
-                      font = ImageFont.truetype(FONT_PATH, font_size)
-                  except OSError:
-                      font = None
-              if font is None:
-                  font = ImageFont.load_default()
-              for _ in range(6):
+              max_text_w = max(1, int(round(hi_w * 0.92)) - badge_w - gap)
+              font_size = max(1, int(round(badge_h / 0.72)))
+              layer = None
+              for _ in range(16):
+                  font = _font(font_size)
                   bbox = draw.textbbox((0, 0), text, font=font)
-                  total = icon_side + max(2, int(icon_side * 0.18)) + (bbox[2] - bbox[0])
-                  if total <= width * 0.92:
+                  text_w = max(1, bbox[2] - bbox[0])
+                  text_h = max(1, bbox[3] - bbox[1])
+                  pad = max(2, int(round(font_size * 0.08)))
+                  layer = Image.new('RGBA',
+                                    (text_w + pad * 2, text_h + pad * 2),
+                                    (0, 0, 0, 0))
+                  ImageDraw.Draw(layer).text(
+                      (pad - bbox[0], pad - bbox[1]), text, font=font, fill=DARK)
+                  compressed_w = max(1, int(round(layer.width * 0.86)))
+                  if compressed_w <= max_text_w or font_size <= 8:
                       break
-                  icon_side = max(4, int(icon_side * 0.85))
-                  font_size = max(4, int(font_size * 0.85))
-                  try:
-                      font = ImageFont.truetype(FONT_PATH, font_size)
-                  except OSError:
-                      font = ImageFont.load_default()
-              bbox = draw.textbbox((0, 0), text, font=font)
-              text_w = bbox[2] - bbox[0]
-              text_h = bbox[3] - bbox[1]
-              gap = max(2, int(icon_side * 0.18))
-              left = (width - (icon_side + gap + text_w)) // 2
-              top = (height - icon_side) // 2
-              radius = max(1, icon_side // 4)
-              draw.rounded_rectangle([left, top, left + icon_side, top + icon_side],
-                                     radius=radius, fill=RED)
-              tri_w = max(2, int(icon_side * 0.42))
-              tri_h = max(2, int(icon_side * 0.5))
-              cx = left + icon_side // 2 + max(1, int(icon_side * 0.04))
-              cy = top + icon_side // 2
-              draw.polygon([(cx - tri_w // 2, cy - tri_h // 2),
-                            (cx - tri_w // 2, cy + tri_h // 2),
-                            (cx + tri_w // 2, cy)], fill=WHITE)
-              draw.text((left + icon_side + gap, (height - text_h) // 2 - bbox[1]),
-                        text, font=font, fill=DARK)
-              return image
+                  font_size = max(8, int(round(font_size * 0.9)))
+              # YouTube Sans / Trade Gothic Bold is condensed; emulate it by
+              # compressing the bold fallback horizontally to 0.86x.
+              compressed_w = max(1, int(round(layer.width * 0.86)))
+              layer = layer.resize((compressed_w, layer.height),
+                                   Image.Resampling.LANCZOS)
+              total_w = badge_w + gap + layer.width
+              left = int(round((hi_w - total_w) / 2.0))
+              group_h = max(badge_h, layer.height)
+              top = int(round((hi_h - group_h) / 2.0))
+              _paint_badge(draw, left, top + (group_h - badge_h) // 2,
+                           badge_w, badge_h)
+              image.alpha_composite(
+                  layer, (left + badge_w + gap, top + (group_h - layer.height) // 2))
+              return image.resize((width, height), Image.Resampling.LANCZOS)
 
           def collect_images(patterns):
               found = []
@@ -256,8 +297,9 @@ jobs:
                   except Exception as error:
                       print('icone ignorado:', path, error)
                       continue
-                  foreground = 'foreground' in os.path.basename(path).lower()
-                  rounded_icon(size, foreground).save(path, 'PNG')
+                  name = os.path.basename(path).lower()
+                  rounded_icon(size, foreground='foreground' in name,
+                               round_icon='round' in name).save(path, 'PNG')
                   print('icone:', path, size)
                   done += 1
               for path in banners:
