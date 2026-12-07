@@ -7,7 +7,7 @@ name: Gerar APK TizenTube Custom
 
 on:
   push:
-    branches: [ '*' ]
+    branches: [ '**' ]
   workflow_dispatch:
 
 jobs:
@@ -53,10 +53,18 @@ jobs:
       - name: Injetar minhas otimizacoes
         run: |
           set -euo pipefail
-          my_js="$(find . -name tizentube_optimization.js -not -path './unpacked/*' -print -quit)"
-          echo "Meu script: ${my_js}"
+          expected="cobalt/shell/embedded_resources/cobalt_java_script_polyfill/tizentube_optimization.js"
+          my_js="$(find . -path "*/${expected}" -not -path './unpacked/*' -print -quit)"
+          test -n "${my_js}" || { echo "ERRO: ${expected} nao encontrado"; exit 1; }
+          test "$(realpath "${my_js}")" = "$(realpath "${expected}")" || {
+            echo "ERRO: arquivo inesperado: ${my_js}"; exit 1;
+          }
+          echo "Meu script: ${my_js} ($(sha256sum "${my_js}" | cut -d' ' -f1))"
           mkdir -p unpacked/assets
           cp "${my_js}" unpacked/assets/tizentube_optimization.js
+          test -s unpacked/assets/tizentube_optimization.js
+          cmp "${my_js}" unpacked/assets/tizentube_optimization.js
+          echo "asset empacotado: $(sha256sum unpacked/assets/tizentube_optimization.js | cut -d' ' -f1)"
           python3 - <<'PY'
           import glob, os, re, sys
 
@@ -89,7 +97,12 @@ jobs:
           assert len(payload) <= slot, 'loader %d > slot %d' % (len(payload), slot)
           buf[start:start + slot] = payload + b'\x00' * (slot - len(payload))
           open(path, 'wb').write(buf)
+          slot_bytes = bytes(buf[start:start + slot])
+          assert payload in slot_bytes, 'loader nao gravado no slot'
+          assert b'jsdelivr' not in slot_bytes.lower(), (
+              'fallback JSDelivr/upstream permaneceu no slot')
           print('injecao: %s (slot %d, loader %d)' % (path, slot, len(payload)))
+          print('loader url: %s' % url)
 
           manifest = 'unpacked/AndroidManifest.xml'
           xml = open(manifest, encoding='utf-8').read()
