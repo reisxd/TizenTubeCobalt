@@ -1819,33 +1819,88 @@
     }
   };
 
+  const ttVideoIdFromValue = (value) => {
+    if (!value || typeof value !== 'string') return '';
+    const direct = value.match(/^[A-Za-z0-9_-]{6,}$/);
+    if (direct) return direct[0];
+    const param = value.match(/[?&#]v=([A-Za-z0-9_-]{6,})/);
+    if (param) return param[1];
+    const path = value.match(/\/watch\/([A-Za-z0-9_-]{6,})/);
+    if (path) return path[1];
+    const image = value.match(/\/vi\/([A-Za-z0-9_-]{11})\//);
+    if (image) return image[1];
+    return '';
+  };
+
   const ttCurrentVideoId = () => {
+    const candidates = [];
     try {
       const player = document.getElementById('movie_player') ||
           document.querySelector('.html5-video-player');
-      if (player && typeof player.getVideoData === 'function') {
-        const data = player.getVideoData();
-        if (data && typeof data.video_id === 'string' && data.video_id) {
-          return data.video_id;
+      if (player) {
+        if (typeof player.getVideoData === 'function') {
+          const data = player.getVideoData();
+          if (data) candidates.push(data.video_id);
+        }
+        if (player.getAttribute) {
+          candidates.push(player.getAttribute('video-id'));
+          candidates.push(player.getAttribute('data-video-id'));
+        }
+        if (player.dataset) candidates.push(player.dataset.videoId);
+      }
+    } catch (error) {
+    }
+    try {
+      const ytplayer = window.ytplayer;
+      if (ytplayer && typeof ytplayer === 'object') {
+        if (ytplayer.config && ytplayer.config.args) {
+          candidates.push(ytplayer.config.args.video_id);
+        }
+        if (typeof ytplayer.getVideoData === 'function') {
+          const data = ytplayer.getVideoData();
+          if (data) candidates.push(data.video_id);
         }
       }
     } catch (error) {
     }
     try {
-      const match = location.href.match(/[?&#]v=([A-Za-z0-9_-]{6,})/);
-      if (match) return match[1];
+      candidates.push(location.href);
     } catch (error) {
     }
     try {
       for (const video of document.querySelectorAll('video')) {
-        const poster = video.poster || '';
-        const posterMatch = poster.match(/\/vi\/([A-Za-z0-9_-]{11})\//);
-        if (posterMatch) return posterMatch[1];
-        const source = video.currentSrc || video.src || '';
-        const sourceMatch = source.match(/\/vi\/([A-Za-z0-9_-]{11})\//);
-        if (sourceMatch) return sourceMatch[1];
+        if (video.getAttribute) {
+          candidates.push(video.getAttribute('data-video-id'));
+          candidates.push(video.getAttribute('video-id'));
+        }
+        if (video.dataset) candidates.push(video.dataset.videoId);
+        candidates.push(video.videoId);
+        candidates.push(video.poster);
+        candidates.push(video.currentSrc || video.src);
       }
     } catch (error) {
+    }
+    try {
+      for (const node of document.querySelectorAll(
+          'ytlr-watch-metadata, ytlr-watch-default, ' +
+          'ytlr-watch-next-metadata')) {
+        if (node.getAttribute) {
+          candidates.push(node.getAttribute('video-id'));
+          candidates.push(node.getAttribute('data-video-id'));
+        }
+        candidates.push(node.videoId);
+        const inner = node.querySelector &&
+            node.querySelector('[data-video-id], [video-id]');
+        if (inner && inner.getAttribute) {
+          candidates.push(inner.getAttribute('data-video-id'));
+          candidates.push(inner.getAttribute('video-id'));
+        }
+      }
+    } catch (error) {
+    }
+    for (const candidate of candidates) {
+      const id = ttVideoIdFromValue(candidate);
+      if (id) return id;
     }
     return '';
   };
@@ -1935,6 +1990,12 @@
       if (!(time > 5) || video.duration - time <= 5) return;
       if (Math.abs((Number(video.currentTime) || 0) - time) >= 1) {
         video.currentTime = time;
+        if (typeof video.play === 'function') {
+          const played = video.play();
+          if (played && typeof played.catch === 'function') {
+            played.catch(() => {});
+          }
+        }
       }
       ttAppliedVideoId = id;
     } catch (error) {
@@ -2317,8 +2378,27 @@
 
   // Search is immutable: any marker this script (or another mod) added is
   // cleared, in every navigation state.
+  const ttGuideCollapsed = () => {
+    try {
+      const guide = document.querySelector(
+          'ytlr-guide-renderer, ytlr-guide, ytlr-app-guide, ' +
+          '#guide, [idomkey="guide"]');
+      if (!guide) return false;
+      if (guide.hasAttribute('collapsed') ||
+          guide.getAttribute('aria-expanded') === 'false' ||
+          /collapsed/i.test(String(guide.className || ''))) {
+        return true;
+      }
+      const rect = guide.getBoundingClientRect();
+      return rect.width > 0 && rect.width < 120;
+    } catch (error) {
+      return false;
+    }
+  };
+
   const ttProtectSearchEntry = () => {
     try {
+      const collapsed = ttGuideCollapsed();
       for (const entry of document.querySelectorAll(
           'ytlr-guide-entry-renderer, ytd-guide-entry-renderer, ' +
           'ytd-mini-guide-entry-renderer, ytlr-guide-entry, ' +
@@ -2329,13 +2409,14 @@
             entry.getAttribute('aria-label') || entry.getAttribute('title') ||
             entry.textContent || '');
         if (!label || !TT_SEARCH_ENTRY.test(label)) continue;
-        if (!entry.hasAttribute('data-tt-shorts-hidden') &&
-            !entry.hasAttribute('data-tt-premium-hidden') && !entry.hidden &&
-            !entry.hasAttribute('aria-hidden') && !entry.style.display) {
-          continue;
-        }
+        // Our own markers are always cleared; the app's collapsed state is not.
         entry.removeAttribute('data-tt-shorts-hidden');
         entry.removeAttribute('data-tt-premium-hidden');
+        if (collapsed) continue;
+        if (!entry.hidden && !entry.hasAttribute('aria-hidden') &&
+            !entry.style.display) {
+          continue;
+        }
         entry.removeAttribute('aria-hidden');
         entry.removeAttribute('inert');
         entry.hidden = false;
@@ -2443,7 +2524,8 @@
   const ttIsWatchPage = () => {
     try {
       if (/[?&#]v=[A-Za-z0-9_-]{6,}/.test(location.href)) return true;
-      if (location.pathname === '/watch') return true;
+      if (location.pathname === '/watch' ||
+          location.pathname.startsWith('/watch/')) return true;
       const watch = document.querySelector('ytlr-watch-default');
       if (watch && watch.getBoundingClientRect().height > 0) return true;
       // A mini-player can keep a video visible on the home page, so a visible
@@ -2470,18 +2552,45 @@
     if (watch) ttPinPlayerChrome();
   };
 
+  const ttPlayerContainer = (element) => {
+    let node = element.parentElement;
+    while (node && node !== document.body) {
+      if (node.matches && node.matches(
+          '#movie_player, ytlr-watch-default, .html5-video-player, ' +
+          'ytlr-player, ytlr-watch, ytlr-watch-renderer')) {
+        return node;
+      }
+      node = node.parentElement;
+    }
+    return null;
+  };
+
+  const ttPreparePin = (element) => {
+    for (const node of [ttPlayerContainer(element), element.parentElement]) {
+      if (!node || !node.style) continue;
+      try {
+        if (getComputedStyle(node).position === 'static') {
+          node.style.setProperty('position', 'relative', 'important');
+        }
+      } catch (error) {
+      }
+    }
+  };
+
   const ttPin = (element, bottom) => {
     if (!element || !element.isConnected) return;
     const rect = element.getBoundingClientRect();
     const viewport = window.innerHeight || 1;
     if (rect.height <= 0 || rect.height > viewport * 0.7) return;
     if (rect.top >= viewport * 0.45) return;
-    element.style.setProperty('position', 'absolute', 'important');
+    ttPreparePin(element);
+    element.style.setProperty('position', 'fixed', 'important');
     element.style.setProperty('top', 'auto', 'important');
     element.style.setProperty('bottom', bottom, 'important');
     element.style.setProperty('left', '2.5vw', 'important');
     element.style.setProperty('right', '2.5vw', 'important');
     element.style.setProperty('width', 'auto', 'important');
+    element.style.setProperty('box-sizing', 'border-box', 'important');
     element.style.setProperty('transform', 'none', 'important');
   };
 
@@ -2500,12 +2609,14 @@
         rect.left <= window.innerWidth * 0.18) {
       return;
     }
-    metadata.style.setProperty('position', 'absolute', 'important');
+    ttPreparePin(metadata);
+    metadata.style.setProperty('position', 'fixed', 'important');
     metadata.style.setProperty('top', '2.5vh', 'important');
     metadata.style.setProperty('left', '2.5vw', 'important');
     metadata.style.setProperty('right', 'auto', 'important');
     metadata.style.setProperty('bottom', 'auto', 'important');
     metadata.style.setProperty('max-width', '62vw', 'important');
+    metadata.style.setProperty('box-sizing', 'border-box', 'important');
     metadata.style.setProperty('transform', 'none', 'important');
   };
 
@@ -2570,19 +2681,30 @@
     }
   };
 
+  const TT_SPONSOR_NODE_SELECTOR = [
+    '[class*="sponsorblock" i]',
+    '[id*="sponsorblock" i]',
+    '[class*="sponsor-block" i]',
+    '.ytaf-sponsorblock-segment-container',
+    '.ytaf-sponsorblock-segment',
+    '.ytaf-notification-container',
+    '.ytaf-ui-watchControl-overlayMessage',
+  ].join(',');
+
   const ttSilenceSponsorBlockDom = () => {
     try {
-      for (const node of document.querySelectorAll(
-          '.ytaf-notification-container, .ytaf-ui-watchControl-overlayMessage, ' +
-          '[class*="toast" i], [class*="notification" i], ' +
-          '[class*="overlayToast" i], [id*="toast" i]')) {
+      for (const node of document.querySelectorAll(TT_SPONSOR_NODE_SELECTOR)) {
+        if (!node.isConnected) continue;
         if (!TT_SPONSOR_TEXT.test(ttNormalize(node.textContent))) continue;
-        const message = node.matches('.message, [class*="message" i]') ?
-            node : node.querySelector('.message, [class*="message" i]');
-        if (message && TT_SPONSOR_TEXT.test(ttNormalize(message.textContent))) {
-          message.remove();
-        } else {
+        if (!node.matches('.ytaf-notification-container')) {
           node.remove();
+          continue;
+        }
+        // The shared notification container may hold unrelated messages.
+        for (const child of [...node.children]) {
+          if (TT_SPONSOR_TEXT.test(ttNormalize(child.textContent))) {
+            child.remove();
+          }
         }
       }
     } catch (error) {
@@ -2755,7 +2877,6 @@
       ytlr-search-page ytlr-shelf-renderer,
       ytlr-search-page ytlr-horizontal-list-renderer,
       ytlr-search-page ytlr-grid-renderer {
-        overflow: visible !important;
         box-sizing: border-box !important;
         max-width: 100vw !important;
         padding-left: 2.5vw !important;
@@ -2768,7 +2889,8 @@
       ytlr-search-page ytlr-video-with-context-renderer,
       ytlr-search-page ytlr-media-item-renderer {
         box-sizing: border-box !important;
-        max-width: 100% !important;
+        max-width: calc(100vw - 5vw) !important;
+        transform-origin: left center !important;
         margin-left: 0.35vw !important;
         margin-right: 0.35vw !important;
       }
