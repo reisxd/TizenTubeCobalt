@@ -1,0 +1,416 @@
+name: Gerar APK TizenTube Custom
+
+# Pipeline validado localmente com exit 0: APK oficial armeabi-v7a -> apktool d -s
+# -> loader silencioso injetado no libchrobalt.so (slot do preflight) + largeHeap
+# -> nome/icone/banner do YouTube -> apktool b com aapt2 do build-tools 34
+# -> zipalign -p 4 -> apksigner.
+
+on:
+  push:
+    branches: [ '**' ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar meu codigo do repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar Apktool e Java
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq apktool unzip zip default-jre-headless fonts-liberation
+
+      - name: Instalar Pillow
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --break-system-packages pillow || pip install --quiet pillow
+          python3 -c "import PIL; print('Pillow', PIL.__version__)"
+
+      - name: Baixar Android build-tools (aapt2 novo)
+        run: |
+          set -euo pipefail
+          curl -sL -o build-tools.zip https://dl.google.com/android/repository/build-tools_r34-linux.zip
+          unzip -q -o build-tools.zip -d build-tools
+          bt="$(ls -d "${PWD}"/build-tools/android-* | head -1)"
+          chmod +x "${bt}/zipalign" "${bt}/apksigner"
+          echo "BT=${bt}" >> "$GITHUB_ENV"
+          "${bt}/aapt2" version
+
+      - name: Baixar APK Oficial (armeabi-v7a)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download -R reisxd/TizenTubeCobalt --pattern "cobalt-arm.apk" -D . --clobber
+          mv cobalt-arm.apk oficial.apk
+          ls -lh oficial.apk
+
+      - name: Desempacotar
+        run: apktool d -s oficial.apk -o unpacked
+
+      - name: Injetar minhas otimizacoes
+        run: |
+          set -euo pipefail
+          expected="cobalt/shell/embedded_resources/cobalt_java_script_polyfill/tizentube_optimization.js"
+          my_js="$(find . -path "*/${expected}" -not -path './unpacked/*' -print -quit)"
+          test -n "${my_js}" || { echo "ERRO: ${expected} nao encontrado"; exit 1; }
+          test "$(realpath "${my_js}")" = "$(realpath "${expected}")" || {
+            echo "ERRO: arquivo inesperado: ${my_js}"; exit 1;
+          }
+          echo "Meu script: ${my_js} ($(sha256sum "${my_js}" | cut -d' ' -f1))"
+          mkdir -p unpacked/assets
+          cp "${my_js}" unpacked/assets/tizentube_optimization.js
+          test -s unpacked/assets/tizentube_optimization.js
+          cmp "${my_js}" unpacked/assets/tizentube_optimization.js
+          echo "asset empacotado: $(sha256sum unpacked/assets/tizentube_optimization.js | cut -d' ' -f1)"
+          python3 - <<'PY'
+          import glob, os, re, sys
+
+          url = ('https://raw.githubusercontent.com/'
+                 + os.environ['GITHUB_REPOSITORY'] + '/' + os.environ['GITHUB_SHA']
+                 + '/cobalt/shell/embedded_resources/cobalt_java_script_polyfill/'
+                   'tizentube_optimization.js')
+          payload = ('(function f(n){fetch("' + url + '")'
+                     '.then(function(r){return r.text()})'
+                     '.then(function(t){(0,eval)(t)})'
+                     '.catch(function(e){if(n<1)setTimeout(function(){f(n+1)},3000)})})(0)').encode()
+          assert len(payload) <= 686, 'loader %d > 686' % len(payload)
+
+          marker = b'JSDelivr is not reachable'
+          target = None
+          for path in glob.glob('unpacked/lib/**/*.so', recursive=True):
+              data = open(path, 'rb').read()
+              if marker in data:
+                  target = (path, data)
+                  break
+          if target is None:
+              sys.exit('ERRO: loader do TizenTube nao encontrado em nenhum .so')
+
+          path, data = target
+          buf = bytearray(data)
+          off = buf.find(marker)
+          start = buf.rfind(b'\x00', 0, off) + 1
+          end = buf.find(b'\x00', off)
+          slot = end - start
+          assert len(payload) <= slot, 'loader %d > slot %d' % (len(payload), slot)
+          buf[start:start + slot] = payload + b'\x00' * (slot - len(payload))
+          open(path, 'wb').write(buf)
+          slot_bytes = bytes(buf[start:start + slot])
+          assert payload in slot_bytes, 'loader nao gravado no slot'
+          assert b'jsdelivr' not in slot_bytes.lower(), (
+              'fallback JSDelivr/upstream permaneceu no slot')
+          print('injecao: %s (slot %d, loader %d)' % (path, slot, len(payload)))
+          print('loader url: %s' % url)
+
+          manifest = 'unpacked/AndroidManifest.xml'
+          xml = open(manifest, encoding='utf-8').read()
+          m = re.search(r'xmlns:([A-Za-z0-9_]+)="http://schemas.android.com/apk/res/android"', xml)
+          if m is None:
+              sys.exit('ERRO: namespace android nao encontrado no manifest')
+          prefix = m.group(1)
+          if 'largeHeap' in xml:
+              print('largeHeap: ja presente')
+          else:
+              xml = re.sub(r'<application(\s)',
+                           r'<application ' + prefix + r':largeHeap="true"\1', xml, count=1)
+              open(manifest, 'w', encoding='utf-8').write(xml)
+              print('largeHeap: adicionado (%s)' % prefix)
+
+          public = 'unpacked/res/values/public.xml'
+          if os.path.exists(public):
+              s = open(public, encoding='utf-8').read()
+              n = len(re.findall(r'<public[^>]*name="\$[^"]*"[^>]*/>', s))
+              s = re.sub(r'\s*<public[^>]*name="\$[^"]*"[^>]*/>', '', s)
+              open(public, 'w', encoding='utf-8').write(s)
+              print('public.xml: %d entradas com $ removidas' % n)
+          PY
+
+      - name: Aplicar nome, icone e banner do YouTube
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import fnmatch
+          import glob
+          import os
+          import re
+          import xml.etree.ElementTree as ET
+
+          from PIL import Image, ImageDraw, ImageFont
+
+          ANDROID = 'http://schemas.android.com/apk/res/android'
+          RES = 'unpacked/res'
+          WHITE = (255, 255, 255, 255)
+          RED = (255, 0, 0, 255)
+          DARK = (33, 33, 33, 255)
+          BORDER = (229, 229, 229, 255)
+          SS = 4
+          FONT_CANDIDATES = [
+              '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
+              '/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf',
+              '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+          ]
+
+          def set_app_name():
+              for path in sorted(glob.glob(os.path.join(RES, 'values*', 'strings.xml'))):
+                  try:
+                      tree = ET.parse(path)
+                  except ET.ParseError as error:
+                      print('strings ignorado:', path, error)
+                      continue
+                  changed = False
+                  for node in tree.getroot().findall('string'):
+                      if node.get('name') == 'app_name':
+                          node.text = 'YouTube'
+                          changed = True
+                  if changed:
+                      tree.write(path, encoding='utf-8', xml_declaration=True)
+                      print('app_name -> YouTube:', path)
+
+          def set_manifest_label():
+              path = 'unpacked/AndroidManifest.xml'
+              ET.register_namespace('n1', ANDROID)
+              tree = ET.parse(path)
+              root = tree.getroot()
+              application = root.find('application')
+              if application is not None:
+                  application.set('{%s}label' % ANDROID, 'YouTube')
+              for activity in root.iter('activity'):
+                  if activity.get('{%s}label' % ANDROID) is not None:
+                      activity.set('{%s}label' % ANDROID, 'YouTube')
+              tree.write(path, encoding='utf-8', xml_declaration=True)
+              print('label -> YouTube: unpacked/AndroidManifest.xml')
+
+          def _paint_badge(draw, left, top, width, height):
+              """Official red squircle badge + white play triangle.
+
+              Rendered on a 4x canvas. The body is a rounded rectangle with
+              radius 0.22*height; a shallow ellipse adds the slight top/bottom
+              arch of the official squircle. The triangle uses the official
+              proportions (height 0.42*height, width 0.36*height).
+              """
+              radius = max(1, int(round(0.22 * height)))
+              right = left + width - 1
+              bottom = top + height - 1
+              draw.rounded_rectangle([left, top, right, bottom],
+                                     radius=radius, fill=RED)
+              arch = height * 0.012
+              draw.ellipse([left, top - arch, right, bottom + arch], fill=RED)
+              tri_h = height * 0.42
+              tri_w = height * 0.36
+              cx = left + width / 2.0 + tri_w * 0.08
+              cy = top + height / 2.0
+              draw.polygon([(cx - tri_w / 2.0, cy - tri_h / 2.0),
+                            (cx - tri_w / 2.0, cy + tri_h / 2.0),
+                            (cx + tri_w / 2.0, cy)], fill=WHITE)
+
+          def draw_youtube_play_badge(size):
+              """Return the official YouTube play badge as an RGBA image."""
+              width, height = size
+              hi_w, hi_h = max(1, width * SS), max(1, height * SS)
+              image = Image.new('RGBA', (hi_w, hi_h), (0, 0, 0, 0))
+              draw = ImageDraw.Draw(image)
+              _paint_badge(draw, 0, 0, hi_w, hi_h)
+              return image.resize((width, height), Image.Resampling.LANCZOS)
+
+          def _font(size):
+              for path in FONT_CANDIDATES:
+                  if os.path.exists(path):
+                      try:
+                          return ImageFont.truetype(path, size)
+                      except OSError:
+                          continue
+              return ImageFont.load_default()
+
+          def rounded_icon(size, foreground=False, round_icon=False):
+              width, height = size
+              hi_w, hi_h = max(1, width * SS), max(1, height * SS)
+              image = Image.new('RGBA', (hi_w, hi_h), (0, 0, 0, 0))
+              draw = ImageDraw.Draw(image)
+              if not foreground:
+                  if round_icon:
+                      draw.ellipse([0, 0, hi_w - 1, hi_h - 1], fill=WHITE,
+                                   outline=BORDER, width=max(1, SS))
+                  else:
+                      draw.rectangle([0, 0, hi_w - 1, hi_h - 1], fill=WHITE)
+              badge_w = int(round(hi_w * 0.62))
+              badge_h = int(round(badge_w / 1.42))
+              left = (hi_w - badge_w) / 2.0
+              top = (hi_h - badge_h) / 2.0
+              _paint_badge(draw, left, top, badge_w, badge_h)
+              return image.resize((width, height), Image.Resampling.LANCZOS)
+
+          def _text_layer(text, font_size):
+              font = _font(font_size)
+              probe = Image.new('RGBA', (1, 1), (0, 0, 0, 0))
+              bbox = ImageDraw.Draw(probe).textbbox((0, 0), text, font=font)
+              text_w = max(1, bbox[2] - bbox[0])
+              text_h = max(1, bbox[3] - bbox[1])
+              layer = Image.new('RGBA', (text_w, text_h), (0, 0, 0, 0))
+              ImageDraw.Draw(layer).text(
+                  (-bbox[0], -bbox[1]), text, font=font, fill=DARK)
+              return layer
+
+          def banner(size):
+              width, height = size
+              hi_w, hi_h = max(1, width * SS), max(1, height * SS)
+              image = Image.new('RGBA', (hi_w, hi_h), WHITE)
+              draw = ImageDraw.Draw(image)
+              # The official Android TV card uses a logo group that spans
+              # ~74% of the banner width with a red badge ~38% of its height.
+              target_total_w = max(1, int(round(hi_w * 0.74)))
+              badge_h = int(round(hi_h * 0.38))
+              badge_w = int(round(badge_h * 1.42))
+              gap = int(round(hi_w * 0.035))
+              target_text_w = max(1, target_total_w - badge_w - gap)
+              text = 'YouTube'
+              font_size = max(1, int(round(badge_h / 0.72)))
+              layer = _text_layer(text, font_size)
+              # Solve for the font size that makes the 0.86x-compressed
+              # wordmark fill the remaining width exactly (within 1px at 4x).
+              for _ in range(48):
+                  compressed_w = max(1, int(round(layer.width * 0.86)))
+                  if abs(compressed_w - target_text_w) <= 1:
+                      break
+                  ratio = target_text_w / float(max(1, compressed_w))
+                  new_size = max(1, int(round(font_size * ratio)))
+                  if new_size == font_size:
+                      new_size = font_size + (
+                          1 if compressed_w < target_text_w else -1)
+                  font_size = min(max(1, new_size), max(1, badge_h * 2))
+                  layer = _text_layer(text, font_size)
+              compressed_w = max(1, int(round(layer.width * 0.86)))
+              layer = layer.resize((compressed_w, layer.height),
+                                   Image.Resampling.LANCZOS)
+              total_w = badge_w + gap + layer.width
+              left = int(round((hi_w - total_w) / 2.0))
+              group_h = max(badge_h, layer.height)
+              top = int(round((hi_h - group_h) / 2.0))
+              _paint_badge(draw, left, top + (group_h - badge_h) // 2,
+                           badge_w, badge_h)
+              image.alpha_composite(
+                  layer, (left + badge_w + gap,
+                          top + (group_h - layer.height) // 2))
+              return image.resize((width, height), Image.Resampling.LANCZOS)
+
+          def collect_images(patterns):
+              found = []
+              for base in sorted(glob.glob(os.path.join(RES, 'mipmap*')) +
+                                 glob.glob(os.path.join(RES, 'drawable*'))):
+                  if not os.path.isdir(base):
+                      continue
+                  for name in os.listdir(base):
+                      lower = name.lower()
+                      if lower.endswith('.xml') or '.9' in lower:
+                          continue
+                      if any(fnmatch.fnmatch(lower, pattern) for pattern in patterns):
+                          path = os.path.join(base, name)
+                          if os.path.isfile(path):
+                              found.append(path)
+              return sorted(set(found))
+
+          def redraw_images():
+              icons = collect_images(('ic_launcher*', 'ic_app*'))
+              banners = collect_images(('*banner*',))
+              done = 0
+              for path in icons:
+                  try:
+                      with Image.open(path) as source:
+                          size = source.size
+                  except Exception as error:
+                      print('icone ignorado:', path, error)
+                      continue
+                  name = os.path.basename(path).lower()
+                  rounded_icon(size, foreground='foreground' in name,
+                               round_icon='round' in name).save(path, 'PNG')
+                  print('icone:', path, size)
+                  done += 1
+              for path in banners:
+                  try:
+                      with Image.open(path) as source:
+                          size = source.size
+                  except Exception as error:
+                      print('banner ignorado:', path, error)
+                      continue
+                  banner(size).save(path, 'PNG')
+                  print('banner:', path, size)
+                  done += 1
+              return done
+
+          def fix_adaptive_backgrounds():
+              colors = set()
+              for path in glob.glob(os.path.join(RES, 'mipmap-anydpi*', '*.xml')):
+                  try:
+                      tree = ET.parse(path)
+                  except ET.ParseError:
+                      continue
+                  for node in tree.getroot().iter():
+                      if not node.tag.endswith('background'):
+                          continue
+                      drawable = node.get('{%s}drawable' % ANDROID) or ''
+                      match = re.match(r'@color/([A-Za-z0-9_]+)$', drawable)
+                      if match:
+                          colors.add(match.group(1))
+              if not colors:
+                  return
+              for path in sorted(glob.glob(os.path.join(RES, 'values*', 'colors.xml'))):
+                  try:
+                      tree = ET.parse(path)
+                  except ET.ParseError:
+                      continue
+                  root = tree.getroot()
+                  changed = False
+                  for node in root.findall('color'):
+                      if node.get('name') in colors:
+                          node.text = '#FFFFFF'
+                          changed = True
+                  if changed:
+                      tree.write(path, encoding='utf-8', xml_declaration=True)
+                      print('colors -> #FFFFFF:', path)
+
+          set_app_name()
+          set_manifest_label()
+          total = redraw_images()
+          fix_adaptive_backgrounds()
+          print('imagens regravadas:', total)
+          PY
+
+      - name: Reempacotar (aapt2)
+        run: |
+          set -euo pipefail
+          if PATH="${BT}:${PATH}" apktool b --use-aapt2 unpacked -o unsigned.apk >build.log 2>&1; then
+            cat build.log
+          elif grep -q "Unrecognized option" build.log; then
+            echo "apktool nao aceita --use-aapt2; usando o padrao"
+            PATH="${BT}:${PATH}" apktool b unpacked -o unsigned.apk
+          else
+            cat build.log
+            exit 1
+          fi
+
+      - name: Alinhar e assinar
+        run: |
+          set -euo pipefail
+          "${BT}/zipalign" -p -f 4 unsigned.apk aligned.apk
+          "${BT}/apksigner" sign \
+            --ks build/android/chromium-debug.keystore \
+            --ks-pass pass:chromium \
+            --ks-key-alias chromiumdebugkey \
+            --key-pass pass:chromium \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out TizenTubeCobalt-TCL-2GB.apk aligned.apk
+
+      - name: Verificar assinatura e alinhamento
+        run: |
+          set -euo pipefail
+          "${BT}/apksigner" verify --verbose TizenTubeCobalt-TCL-2GB.apk
+          "${BT}/zipalign" -c -p 4 TizenTubeCobalt-TCL-2GB.apk
+
+      - name: Disponibilizar APK para Download
+        uses: actions/upload-artifact@v4
+        with:
+          name: TizenTubeCobalt-TCL-2GB
+          path: TizenTubeCobalt-TCL-2GB.apk
+          if-no-files-found: error

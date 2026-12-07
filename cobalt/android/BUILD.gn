@@ -370,9 +370,11 @@ android_apk("cobalt_apk") {
   include_size_info = is_official_build
   version_code = "203"
   version_name = "2.0.3"
-  keystore_path = "../../../../.android/debug.keystore"
-  keystore_name = "androiddebugkey"
-  keystore_password = "android"
+  # Use the in-tree debug keystore: it keeps the signing identity stable across
+  # builds, which a per-run generated key would not.
+  keystore_path = "//build/android/chromium-debug.keystore"
+  keystore_name = "chromiumdebugkey"
+  keystore_password = "chromium"
 }
 
 robolectric_binary("cobalt_coat_junit_tests") {
