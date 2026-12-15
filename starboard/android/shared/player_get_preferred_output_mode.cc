@@ -16,11 +16,24 @@
 #include "starboard/player.h"
 // clang-format on
 
+#include <sys/system_properties.h>
+
 #include <algorithm>
+#include <cstring>
 
 #include "starboard/configuration.h"
 #include "starboard/shared/starboard/media/media_util.h"
 #include "starboard/shared/starboard/player/filter/player_components.h"
+
+namespace {
+
+bool IsBraviaVh2() {
+  char model[PROP_VALUE_MAX] = {};
+  return __system_property_get("ro.product.model", model) > 0 &&
+         std::strcmp(model, "BRAVIA 4K VH2") == 0;
+}
+
+}  // namespace
 
 SbPlayerOutputMode SbPlayerGetPreferredOutputMode(
     const SbPlayerCreationParam* creation_param) {
@@ -94,7 +107,14 @@ SbPlayerOutputMode SbPlayerGetPreferredOutputMode(
   int number_of_output_modes_to_check = 2;
 
   if (is_sdr) {
-    if (creation_param->output_mode == kSbPlayerOutputModeDecodeToTexture) {
+    // On BRAVIA 4K VH2, punch-out can confine video to the top-left
+    // quarter of the panel while the UI remains full screen. Prefer texture
+    // rendering only when the caller has no preference.
+    const bool prefer_texture =
+        creation_param->output_mode == kSbPlayerOutputModeInvalid &&
+        codec != kSbMediaVideoCodecNone && IsBraviaVh2();
+    if (prefer_texture ||
+        creation_param->output_mode == kSbPlayerOutputModeDecodeToTexture) {
       output_modes_to_check[0] = kSbPlayerOutputModeDecodeToTexture;
       output_modes_to_check[1] = kSbPlayerOutputModePunchOut;
     } else {
