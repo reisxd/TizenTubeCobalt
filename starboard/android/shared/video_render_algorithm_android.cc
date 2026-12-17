@@ -34,7 +34,7 @@ using jni_zero::ScopedJavaLocalRef;
 
 namespace {
 
-const int64_t kBufferTooLateThreshold = -32'000;  // -32ms
+const int64_t kBufferTooLateThreshold = -100'000;  // -100ms
 const int64_t kBufferReadyThreshold = 50'000;     // 50ms
 
 jlong GetSystemNanoTime() {
